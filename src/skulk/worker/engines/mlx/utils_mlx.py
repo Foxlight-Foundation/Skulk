@@ -93,7 +93,10 @@ from skulk.worker.engines.mlx.auto_parallel import (
     tensor_auto_parallel,
 )
 from skulk.worker.engines.mlx.drafters.gemma4_assistant import load_assistant_model
-from skulk.worker.engines.mlx.gemma4_prompt import render_gemma4_prompt
+from skulk.worker.engines.mlx.gemma4_prompt import (
+    gemma4_has_no_empty_thought_channel,
+    render_gemma4_prompt,
+)
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import remember_wired_limit_bytes
 
@@ -524,7 +527,7 @@ def _prefers_native_vlm(model_card: ModelCard) -> bool:
     """
     vision_config = model_card.vision
     return vision_config is not None and vision_config.weights_repo == str(
-        model_card.model_id
+        model_card.artifact_repository if model_card.is_custom else model_card.model_id
     )
 
 
@@ -752,6 +755,7 @@ def load_mlx_items(
                 if bound_instance.bound_shard.model_card.artifact_bundle is not None
                 else None
             ),
+            custom_checkpoint=bound_instance.bound_shard.model_card.is_custom,
         )
     else:
         vision_processor = None
@@ -1411,6 +1415,21 @@ def _log_rendered_prompt_shape(
     )
 
 
+def developer_as_system(
+    tokenizer: TokenizerWrapper, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Read ``developer`` messages as system ones where the format lacks the role.
+
+    It is OpenAI's newer name for the system role, and many formats refuse it.
+    """
+    if "developer" in str(getattr(tokenizer, "chat_template", "") or ""):
+        return messages
+    return [
+        {**message, "role": "system"} if message.get("role") == "developer" else message
+        for message in messages
+    ]
+
+
 def apply_chat_template(
     tokenizer: TokenizerWrapper,
     task_params: TextGenerationTaskParams,
@@ -1487,7 +1506,10 @@ def apply_chat_template(
             formatted_messages,
             add_generation_prompt=True,
             enable_thinking=task_params.enable_thinking,
-            suppress_empty_thought_channel=suppress_empty_gemma4_thought_channel,
+            suppress_empty_thought_channel=(
+                suppress_empty_gemma4_thought_channel
+                or gemma4_has_no_empty_thought_channel(tokenizer)
+            ),
         )
         if partial_assistant_content:
             prompt += partial_assistant_content
@@ -1515,6 +1537,8 @@ def apply_chat_template(
     extra_kwargs.update(
         muse_glimmer_template_kwargs(capability_profile, task_params.reasoning_effort)
     )
+
+    formatted_messages = developer_as_system(tokenizer, formatted_messages)
 
     prompt: str = tokenizer.apply_chat_template(
         formatted_messages,
@@ -1945,6 +1969,11 @@ def mx_all_gather_tasks(
         observed on every rank.
     """
 
+    if group is None:
+        if preserve_rank_zero_order:
+            return list(tasks), []
+        return sorted(tasks, key=lambda task: task.task_id), []
+
     def encode_task_id(task_id: TaskId) -> list[int]:
         utf8_task_id = task_id.encode()
         return [
@@ -1957,14 +1986,17 @@ def mx_all_gather_tasks(
         )
 
     uuid_byte_length = 36
+    cpu_stream = mx.default_stream(mx.Device(mx.cpu))
 
     n_tasks = len(tasks)
     all_counts = cast(
         list[int],
-        mx.distributed.all_gather(mx.array([n_tasks]), group=group).tolist(),
+        mx.distributed.all_gather(
+            mx.array([n_tasks]), group=group, stream=cpu_stream
+        ).tolist(),
     )
     max_tasks = max(all_counts)
-    world_size: int = 1 if group is None else group.size()
+    world_size: int = group.size()
 
     if max_tasks == 0:
         return [], []
@@ -1977,7 +2009,7 @@ def mx_all_gather_tasks(
 
     gathered = cast(
         list[list[list[int]]],
-        mx.distributed.all_gather(mx.array(padded), group=group)
+        mx.distributed.all_gather(mx.array(padded), group=group, stream=cpu_stream)
         .reshape(world_size, max_tasks, -1)
         .tolist(),
     )

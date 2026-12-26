@@ -29,9 +29,9 @@ from skulk.store.model_store import ModelStore
 from skulk.store.model_store_client import (
     ModelStoreClient,
     ModelStoreDownloader,
-    _publish_staged_generation,
     _staged_generation_matches,
     _staged_pinned_gguf_missing,
+    publish_staged_generation,
 )
 
 _MODEL_ID = "org/multi-quant-GGUF"
@@ -87,7 +87,7 @@ def test_published_generation_ignores_shared_parent_cleanup_failure(
     leftover = generation_root / "interrupted"
     leftover.mkdir()
 
-    _publish_staged_generation(replacement, destination)
+    publish_staged_generation(replacement, destination)
 
     assert (destination / "model.gguf").read_bytes() == b"new"
     assert leftover.is_dir()

@@ -205,12 +205,17 @@ async def _get_interface_types_from_networksetup() -> dict[str, InterfaceType]:
     if sys.platform != "darwin":
         return {}
 
-    try:
-        result = await run_process(["networksetup", "-listallhardwareports"])
-    except CalledProcessError:
-        return {}
+    from skulk.utils.info_gatherer.info_gatherer import (
+        _get_cached_hardware_ports_output,  # pyright: ignore[reportPrivateUsage]
+    )
 
-    return parse_hardware_port_types(result.stdout.decode())
+    try:
+        output = await _get_cached_hardware_ports_output()
+    except (CalledProcessError, OSError):
+        return {}
+    if output is None:
+        return {}
+    return parse_hardware_port_types(output)
 
 
 def classify_linux_interface(

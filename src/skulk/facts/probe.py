@@ -110,6 +110,79 @@ _LLAMA_CPP_PROBE_SCRIPT = (
 _LLAMA_CPP_PROBE_LOCK = threading.Lock()
 _LLAMA_CPP_PROBE_CACHE: dict[tuple[str, str, str, str], tuple[bool, bool | None]] = {}
 
+_MLX_AUDIO_PROBE_SCRIPT = (
+    "import json\n"
+    "try:\n"
+    "    import mlx_audio\n"
+    "except Exception:\n"
+    "    print(json.dumps({'importable': False}))\n"
+    "else:\n"
+    "    print(json.dumps({'importable': True}))\n"
+)
+_MLX_AUDIO_PROBE_LOCK = threading.Lock()
+_MLX_AUDIO_PROBE_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def probe_mlx_audio(env: Mapping[str, str] | None = None) -> bool:
+    """Probe ``mlx_audio`` importability without loading it into the main daemon.
+
+    Importing ``mlx_audio`` in-process retains the package (and any native/ML
+    dependencies its ``__init__`` pulls in) permanently inside the control-plane
+    process even though speech runs in spawned worker subprocesses. Running the
+    one-shot probe in a short-lived ``-P`` child interpreter preserves ABI/import
+    failure detection while keeping main-node RSS clean.
+    """
+    if "mlx_audio" in sys.modules:
+        loaded = cast(object, sys.modules["mlx_audio"])
+        return loaded is not None
+
+    try:
+        spec = importlib.util.find_spec("mlx_audio")
+    except (ImportError, ValueError, AttributeError):
+        return False
+    if spec is None:
+        return False
+
+    cache_key = (sys.executable, spec.origin or "")
+    with _MLX_AUDIO_PROBE_LOCK:
+        cached = _MLX_AUDIO_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    effective_env = os.environ if env is None else env
+    importable = False
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed probe snippet under current interpreter
+            [sys.executable, "-P", "-c", _MLX_AUDIO_PROBE_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_LIST_DEVICES_TIMEOUT_SECONDS,
+            env=dict(effective_env),
+            check=False,
+        )
+        if completed.returncode == 0:
+            for line in reversed(completed.stdout.splitlines()):
+                stripped = line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                parsed = cast(object, json.loads(stripped))
+                if isinstance(parsed, dict):
+                    raw_imp = cast(dict[str, object], parsed).get("importable")
+                    if isinstance(raw_imp, bool):
+                        importable = raw_imp
+                        break
+        else:
+            logger.debug(
+                f"mlx_audio subprocess probe exited with code {completed.returncode}"
+            )
+    except Exception as error:  # noqa: BLE001 - never-raises contract
+        logger.debug(f"mlx_audio subprocess probe failed: {error}")
+
+    with _MLX_AUDIO_PROBE_LOCK:
+        _MLX_AUDIO_PROBE_CACHE[cache_key] = importable
+    return importable
+
 
 def probe_llama_cpp(
     env: Mapping[str, str] | None = None,
@@ -747,14 +820,7 @@ def gather_node_facts(
 
     llama_cpp_importable, llama_cpp_gpu_offload = probe_llama_cpp(env)
 
-    mlx_audio_importable = False
-    if platform == "darwin":
-        try:
-            import mlx_audio  # noqa: F401  # pyright: ignore[reportMissingTypeStubs, reportUnusedImport]
-
-            mlx_audio_importable = True
-        except Exception as error:  # noqa: BLE001 - native wheels can fail with ABI errors
-            logger.debug(f"mlx_audio not importable: {error}")
+    mlx_audio_importable = probe_mlx_audio(env) if platform == "darwin" else False
 
     llama_server_binary = _binary_fact(LLAMA_SERVER_BIN_ENV, env)
     vllm_binary = _binary_fact(VLLM_BIN_ENV, env)

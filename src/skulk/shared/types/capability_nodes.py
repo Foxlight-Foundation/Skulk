@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from ipaddress import ip_address
 from typing import Literal, cast
 from urllib.parse import parse_qsl, urlsplit
 
@@ -196,6 +197,63 @@ def _validate_identifier(value: str) -> str:
     return value
 
 
+def build_app_surface_url(
+    *,
+    scheme: Literal["http", "https"],
+    host: str,
+    port: int,
+    path: str = "/",
+) -> str:
+    """Build and validate a public browser URL for an App Node web surface.
+
+    Resolves bare IPv6 hosts with bracket formatting, rejects unspecified or
+    multicast numeric addresses, normalizes ``path``, and validates the final
+    URL through :func:`_validate_public_url`.
+
+    Args:
+        scheme: ``"http"`` or ``"https"``.
+        host: Verified reachable IP address or hostname.
+        port: TCP port in ``1..65535``.
+        path: Relative URL path (defaults to ``"/"``).
+
+    Returns:
+        Validated absolute ``http(s)`` URL string safe to advertise on telemetry.
+
+    Raises:
+        ValueError: If scheme, host, port, path, or resulting URL is invalid.
+    """
+    if scheme not in ("http", "https"):
+        raise ValueError("app surface scheme must be 'http' or 'https'")
+    if isinstance(port, bool) or not (1 <= port <= 65535):
+        raise ValueError("app surface port must be an integer in 1..65535")
+    stripped_host = host.strip()
+    if (
+        not stripped_host
+        or any(ch in stripped_host for ch in "@/?#\\")
+        or any(ch.isspace() for ch in stripped_host)
+    ):
+        raise ValueError("app surface host must be a bare host or IP address")
+    formatted_host = stripped_host
+    try:
+        parsed_ip = ip_address(stripped_host.strip("[]"))
+    except ValueError:
+        parsed_ip = None
+    if parsed_ip is not None:
+        if parsed_ip.is_unspecified or parsed_ip.is_multicast:
+            raise ValueError(
+                "app surface host must not be an unspecified or multicast IP"
+            )
+        formatted_host = f"[{parsed_ip}]" if parsed_ip.version == 6 else str(parsed_ip)
+    elif any(ch in stripped_host for ch in ":[]"):
+        raise ValueError("app surface hostname must not contain port or brackets")
+    normalized_path = path.strip() or "/"
+    if not normalized_path.startswith("/"):
+        normalized_path = "/" + normalized_path
+    default_port = 443 if scheme == "https" else 80
+    netloc = formatted_host if port == default_port else f"{formatted_host}:{port}"
+    return _validate_public_url(f"{scheme}://{netloc}{normalized_path}")
+
+
 class CapabilityNodeSurface(FrozenModel):
     """One user-facing surface a capability node exposes.
 
@@ -225,6 +283,31 @@ class CapabilityNodeSurface(FrozenModel):
     @classmethod
     def _check_url(cls, value: str) -> str:
         return _validate_public_url(value)
+
+    @classmethod
+    def from_endpoint(
+        cls,
+        *,
+        surface_id: str,
+        title: str,
+        scheme: Literal["http", "https"],
+        host: str,
+        port: int,
+        path: str = "/",
+        ready: bool = True,
+    ) -> "CapabilityNodeSurface":
+        """Construct a validated surface from a verified host/port endpoint."""
+        return cls(
+            surface_id=surface_id,
+            title=title,
+            url=build_app_surface_url(
+                scheme=scheme,
+                host=host,
+                port=port,
+                path=path,
+            ),
+            ready=ready,
+        )
 
 
 class CapabilityNodeAction(FrozenModel):

@@ -83,9 +83,7 @@ def test_gemma4_processor_batches_single_image_before_generation_slicing(
         ) -> tuple[dict[str, object], list[int]]:
             assert len(images) == 1
             assert return_tensors == "np"
-            return {
-                "pixel_values": np.zeros((3, 768, 768), dtype=np.float32)
-            }, [256]
+            return {"pixel_values": np.zeros((3, 768, 768), dtype=np.float32)}, [256]
 
     def _model_path(*_args: object) -> Path:
         return tmp_path
@@ -509,3 +507,74 @@ def test_gemma3n_processor_uses_configured_pil_backend_without_torchvision(
     assert grid_thw is None
     assert token_counts == [256]
     assert np.asarray(pixel_values).dtype == np.float32
+
+
+def test_bundled_qwen35_uses_staged_processor_and_native_grid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An explicit same-revision processor must never resolve a Hub name."""
+    revision = "a" * 40
+    repo = ModelId("example/qwen")
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_5"}')
+    (tmp_path / "preprocessor_config.json").write_text(
+        '{"image_processor_type":"Qwen2VLImageProcessorFast","patch_size":16,'
+        '"merge_size":2,"temporal_patch_size":2}'
+    )
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("unexpected processor discovery")
+
+    def staged(*_args: object, **_kwargs: object) -> Path:
+        return tmp_path
+
+    monkeypatch.setattr(vision_module, "build_model_path", staged)
+    monkeypatch.setattr(vision_module, "load_image_processor", unexpected)
+    encoder = VisionEncoder(
+        VisionCardConfig(
+            model_type="qwen3_5",
+            weights_repo=str(repo),
+            processor_repo=str(repo),
+            processor_revision=revision,
+        ),
+        ModelId("sovereign/example"),
+        revision,
+        repo,
+        custom_checkpoint=True,
+    )
+    _, grid, counts = encoder.preprocess_images([Image.new("RGB", (256, 256))])
+    assert grid is not None
+    assert grid.tolist() == [[1, 16, 16]]
+    assert counts == [64]
+
+
+def test_registry_qwen35_keeps_catalog_processor_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Normal catalog cards must retain the existing image processor path."""
+    repo = ModelId("example/qwen")
+    revision = "a" * 40
+
+    def staged(*_args: object, **_kwargs: object) -> Path:
+        return tmp_path
+
+    monkeypatch.setattr(vision_module, "build_model_path", staged)
+    config = VisionCardConfig(
+        model_type="qwen3_5",
+        weights_repo=str(repo),
+        processor_repo=str(repo),
+        processor_revision=revision,
+    )
+    assert config.has_bundled_qwen35_processor(repo, revision)
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_5"}')
+
+    processor = _FakeImageProcessor()
+
+    def load_catalog(name: str, **options: object) -> _FakeImageProcessor:
+        assert name == str(repo)
+        assert options == {"revision": revision}
+        return processor
+
+    monkeypatch.setattr(vision_module, "load_image_processor", load_catalog)
+    encoder = VisionEncoder(config, repo, revision, repo)
+    encoder.ensure_processor_loaded()
+    assert encoder.processor is processor

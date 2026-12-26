@@ -450,6 +450,46 @@ describe('Chat client continuation', () => {
     expect(store.getState().chat.conversations[id].continuation).toBeUndefined();
   });
 
+  it('refuses to regenerate a reply its receipt covers and keeps the conversation usable', async () => {
+    const requests: Record<string, unknown>[][] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) !== '/v1/chat/completions') return new Response(JSON.stringify({ enabled: false }));
+      const proof = JSON.parse(atob(new Headers(init?.headers).get('Skulk-Continuation-Proof')!.replaceAll('-', '+').replaceAll('_', '/'))) as { request: Record<string, unknown> };
+      const body = JSON.parse(String(init?.body)) as { messages: Record<string, unknown>[] };
+      requests.push(body.messages);
+      const assistant = { role: 'assistant', content: 'answer' };
+      const receipt = { contract: 'chat.continuation@0.1.0', conversation_id: proof.request.conversation_id, request_nonce: proof.request.nonce, handle: 'ct1_' + String(requests.length).repeat(64), history: await publicHistoryFingerprint([...body.messages, assistant]), expires_at: Date.now() / 1000 + 300 };
+      return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: 'answer' } }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], skulk_continuation: receipt })}\n\ndata: [DONE]\n\n`);
+    }));
+    await renderAndEnroll(); await send('First');
+    const conversation = () => store.getState().chat.conversations[store.getState().chat.activeConversationId!];
+    await settle(() => !!conversation().continuation?.receipt && [...container!.querySelectorAll('button')].some(button => button.textContent === 'Regenerate'));
+    const before = conversation();
+    await click('Regenerate');
+    await settle(() => container!.textContent!.includes('protected by conversation continuity'));
+    expect(conversation()).toEqual(before);
+    expect(requests).toHaveLength(1);
+    await send('Next');
+    await settle(() => conversation().continuation?.receipt?.handle === 'ct1_' + '2'.repeat(64));
+    expect(requests[1]).toEqual([{ role: 'user', content: 'First' }, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'Next' }]);
+  });
+
+  it('keeps a refused request uncertain and leaves its error out of the public history', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/v1/chat/completions'
+      ? new Response(JSON.stringify({ error: { message: 'Delivery is uncertain.' } }), { status: 503 })
+      : new Response(JSON.stringify({ enabled: false }))));
+    await renderAndEnroll(); await send('First');
+    const conversation = () => store.getState().chat.conversations[store.getState().chat.activeConversationId!];
+    await settle(() => conversation().continuation?.phase === 'uncertain' && conversation().messages.length === 2);
+    expect(conversation().messages[1]).toMatchObject({ content: '', errorMessage: 'Error: Delivery is uncertain.' });
+    expect(conversation().messages[1].continuationMessages).toBeUndefined();
+    const before = conversation().messages;
+    await settle(() => [...container!.querySelectorAll('button')].some(button => button.textContent === 'Regenerate'));
+    await click('Regenerate');
+    await settle(() => container!.textContent!.includes('Recover this conversation’s receipt'));
+    expect(conversation().messages).toEqual(before);
+  });
+
   it('retains partial output but refuses mismatching receipt recovery and replay', async () => {
     let calls = 0, receipt: Record<string, unknown> | undefined;
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

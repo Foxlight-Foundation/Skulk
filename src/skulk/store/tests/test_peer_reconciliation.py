@@ -426,6 +426,34 @@ def test_export_capability_is_target_and_manifest_bound(tmp_path: Path) -> None:
         raise AssertionError("export token was accepted by the wrong target")
 
 
+def test_a_transfer_can_resend_what_a_dropped_connection_lost(tmp_path: Path) -> None:
+    path = tmp_path / "model.bin"
+    path.write_bytes(b"weights")
+    manager = ArtifactExportManager()
+    grant = manager.issue_files(
+        {"model.bin": (path, 7)},
+        target_node_id="store-node",
+        authorized=lambda: True,
+        lifetime_seconds=60,
+    )
+
+    def read(offset: int) -> None:
+        manager.consume(
+            grant.token,
+            manager.resolve(
+                grant.token,
+                target_node_id="store-node",
+                relative_path="model.bin",
+                range_header=f"bytes={offset}-",
+            ).byte_count,
+        )
+
+    # Everything was sent, but only two bytes arrived.
+    read(0)
+    read(2)
+    assert 0 < grant.byte_ceiling - 14 <= 64 * 1024 * 1024
+
+
 def test_export_capability_enforces_file_snapshot_and_byte_ceiling(
     tmp_path: Path,
 ) -> None:

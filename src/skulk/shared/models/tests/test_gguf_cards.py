@@ -89,9 +89,16 @@ def _fake_model_info(filenames: list[str]):
         files_metadata: bool = False,
     ) -> object:
         del revision, files_metadata
-        siblings = [SimpleNamespace(rfilename=name, size=100) for name in filenames]
+        siblings = [
+            SimpleNamespace(rfilename=name, size=512, blob_id=None, lfs=None)
+            for name in filenames
+        ]
         return SimpleNamespace(
             siblings=siblings,
+            card_data=None,
+            pipeline_tag="text-generation",
+            library_name=None,
+            tags=[],
             safetensors=None,
             sha="d" * 40,
         )
@@ -116,7 +123,7 @@ def _mock_dense_header(monkeypatch: pytest.MonkeyPatch, layers: int = 32) -> Non
     async def read_range(
         _model_id: object, _revision: str, _path: str, start: int, length: int
     ) -> bytes:
-        return blob[start : start + length]
+        return blob.ljust(512, b"\0")[start : start + length]
 
     monkeypatch.setattr(download_utils, "range_read", read_range)
 
@@ -173,19 +180,6 @@ async def test_fetch_gguf_card_stamps_both_llama_engines(
     _mock_dense_header(monkeypatch)
     monkeypatch.setattr(model_cards, "model_info", _fake_model_info(["model-q4.gguf"]))
 
-    async def _fake_config(
-        _model_id: object,
-        _revision: str | None = None,
-    ) -> object:
-        return SimpleNamespace(
-            layer_count=32,
-            hidden_size=4096,
-            num_key_value_heads=8,
-            max_position_embeddings=8192,
-        )
-
-    monkeypatch.setattr(model_cards, "fetch_config_data", _fake_config)
-
     card = await ModelCard.fetch_from_hf(ModelId("some/gguf-repo"))
     assert card.source_revision == "d" * 40
     # Both llama.cpp engines, served first (mirrors the bundled GGUF cards,
@@ -207,7 +201,7 @@ async def test_fetch_gguf_card_stamps_both_llama_engines(
     assert card.placement.backend_preference[0] == "llama_server-vulkan"
     assert card.supports_tensor is False  # no tensor parallelism either way
     assert card.n_layers == 32 and card.hidden_size == 4096
-    assert card.storage_size.in_bytes == 100  # the single selected gguf
+    assert card.storage_size.in_bytes == 512  # the single selected gguf
 
 
 async def test_fetch_gguf_card_honors_requested_file(
@@ -221,26 +215,14 @@ async def test_fetch_gguf_card_honors_requested_file(
         _fake_model_info(["model-Q4_K_M.gguf", requested]),
     )
 
-    async def _fake_config(
-        _model_id: object,
-        _revision: str | None = None,
-    ) -> object:
-        return SimpleNamespace(
-            layer_count=32,
-            hidden_size=4096,
-            num_key_value_heads=8,
-            max_position_embeddings=8192,
-        )
-
-    monkeypatch.setattr(model_cards, "fetch_config_data", _fake_config)
-
     card = await ModelCard.fetch_from_hf(
         ModelId("some/multi-quant-repo"),
         gguf_file=requested,
     )
 
     assert card.gguf_file == requested
-    assert card.quantization == "IQ3"
+    assert card.quantization == "IQ3_XXS"
+    assert card.model_id == "some/multi-quant-repo@iq3-xxs"
 
 
 def test_requested_gguf_must_exist_in_repository() -> None:
@@ -274,14 +256,6 @@ async def test_fetch_gguf_card_reads_header_when_no_config(
     # GGUF binary header instead (#327), rather than failing or fabricating them.
     monkeypatch.setattr(model_cards, "model_info", _fake_model_info(["model-q4.gguf"]))
 
-    async def _raises(
-        _model_id: object,
-        _revision: str | None = None,
-    ) -> object:
-        raise FileNotFoundError("no config.json in this bare GGUF repo")
-
-    monkeypatch.setattr(model_cards, "fetch_config_data", _raises)
-
     blob = _build_gguf(
         [
             _kv_string("general.architecture", "llama"),
@@ -297,7 +271,7 @@ async def test_fetch_gguf_card_reads_header_when_no_config(
     async def _range(
         _model_id: object, _revision: str, _path: str, start: int, length: int
     ) -> bytes:
-        return blob[start : start + length]
+        return blob.ljust(512, b"\0")[start : start + length]
 
     monkeypatch.setattr(download_utils, "range_read", _range)
 
@@ -313,17 +287,9 @@ async def test_fetch_gguf_card_reads_header_when_config_unusable(
     # A config.json that is present but missing num_hidden_layers fails ConfigData
     # validation; that is "config present but unusable", so the header fallback
     # must still kick in rather than letting the ValidationError abort the build.
-    monkeypatch.setattr(model_cards, "model_info", _fake_model_info(["model-q4.gguf"]))
-
-    async def _bad_config(
-        _model_id: object,
-        _revision: str | None = None,
-    ) -> object:
-        # Raises a genuine pydantic ValidationError (layer_count is required).
-        model_cards.ConfigData.model_validate({"hidden_size": 1})
-        raise AssertionError("unreachable")
-
-    monkeypatch.setattr(model_cards, "fetch_config_data", _bad_config)
+    monkeypatch.setattr(
+        model_cards, "model_info", _fake_model_info(["model-q4.gguf", "config.json"])
+    )
 
     blob = _build_gguf(
         [
@@ -340,7 +306,9 @@ async def test_fetch_gguf_card_reads_header_when_config_unusable(
     async def _range(
         _model_id: object, _revision: str, _path: str, start: int, length: int
     ) -> bytes:
-        return blob[start : start + length]
+        if _path == "config.json":
+            return b'{"hidden_size":1}'.ljust(512)[start : start + length]
+        return blob.ljust(512, b"\0")[start : start + length]
 
     monkeypatch.setattr(download_utils, "range_read", _range)
 
@@ -517,18 +485,6 @@ async def test_gguf_card_pins_selected_quant(monkeypatch: pytest.MonkeyPatch) ->
         _fake_model_info(["model-BF16.gguf", "model-Q4_K_M.gguf"]),
     )
 
-    async def _cfg(
-        _m: object,
-        _revision: str | None = None,
-    ) -> object:
-        return SimpleNamespace(
-            layer_count=16,
-            hidden_size=2048,
-            num_key_value_heads=8,
-            max_position_embeddings=8192,
-        )
-
-    monkeypatch.setattr(model_cards, "fetch_config_data", _cfg)
     card = await ModelCard.fetch_from_hf(ModelId("some/gguf-repo"))
     assert card.gguf_file == "model-Q4_K_M.gguf"
     assert card.quantization == "Q4_K_M"

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 
 from skulk.shared.types.chunks import TokenChunk, ToolCallChunk
 from skulk.shared.types.common import CommandId, ModelId, NodeId
@@ -228,3 +229,36 @@ def test_tool_call_passes_on_the_count(monkeypatch: Any) -> None:
     assert len(calls) == 1
     assert calls[0].usage is not None
     assert calls[0].usage.completion_tokens_details.reasoning_tokens == 150
+
+
+def test_streamed_tool_call_without_terminal_finish_raises(monkeypatch: Any) -> None:
+    """An interrupted streamed tool call with no finish_reason must raise, not publish."""
+    task = _task(tools=True)
+    events: list[object] = []
+    server = _Server(
+        lines=[
+            _line(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"ci'},
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    runner = _runner(events, monkeypatch, task, server)
+
+    with pytest.raises(RuntimeError, match="ended before tool call finished"):
+        runner._generate_streaming(task, {}, ModelId("m"), task.command_id)
+
+    tool_chunks = [
+        e.chunk
+        for e in events
+        if isinstance(e, ChunkGenerated) and isinstance(e.chunk, ToolCallChunk)
+    ]
+    assert tool_chunks == []

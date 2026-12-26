@@ -182,6 +182,10 @@ jobs:
         working-directory: dashboard-react
         run: npm run test
 
+      - name: Run dashboard WebKit phone tests
+        working-directory: dashboard-react
+        run: npm run test:webkit
+
   windows-management-node:
     # A Windows node installs the published bindings wheel, imports the full
     # node entry point, and runs the Windows-specific platform, GPU/DXGI,
@@ -232,6 +236,9 @@ jobs:
           --basetemp="$RUNNER_TEMP/t"
           src/skulk/tests/test_platform_participation.py
           src/skulk/tests/test_windows_bindings_wheel.py
+          src/skulk/api/tests/test_sovereign_remote.py
+          src/skulk/store/tests/test_library_platforms.py
+          src/skulk/store/tests/test_library_choice.py
           src/skulk/facts/tests/test_probe.py
           src/skulk/facts/tests/test_derive.py
           src/skulk/provisioning/tests/test_llama_server.py

@@ -157,8 +157,41 @@ def test_builder_forces_sequential_for_gemma4_runtime(
 
     generator = builder.build()
 
-    assert isinstance(generator, SequentialGenerator)
-    assert not isinstance(generator, BatchGenerator)
+    # Single-node Gemma 4 now uses BatchGenerator for continuous batching.
+    assert isinstance(generator, BatchGenerator)
+    assert not isinstance(generator, SequentialGenerator)
+
+    # Distributed Gemma 4 still forces SequentialGenerator until distributed
+    # BatchGenerator compatibility is qualified.
+    class _FakeGroup:
+        def rank(self) -> int:
+            return 0
+
+        def size(self) -> int:
+            return 2
+
+    dist_builder = Builder(
+        model_id=ModelId("local/custom-gemma-runtime"),
+        event_sender=event_send,
+        cancel_receiver=cancel_recv,
+        inference_model=cast(Model, cast(object, _FakeModel())),
+        tokenizer=cast(TokenizerWrapper, cast(object, _FakeTokenizer())),
+        group=cast(mx.distributed.Group | None, cast(object, _FakeGroup())),
+        model_card=ModelCard(
+            model_id=ModelId("local/custom-gemma-runtime"),
+            storage_size=Memory(),
+            n_layers=1,
+            hidden_size=1,
+            supports_tensor=False,
+            tasks=[ModelTask.TextGeneration],
+            runtime=RuntimeCapabilityCardConfig(
+                prompt_renderer=PromptRendererType.Gemma4
+            ),
+        ),
+    )
+    dist_generator = dist_builder.build()
+    assert isinstance(dist_generator, SequentialGenerator)
+    assert not isinstance(dist_generator, BatchGenerator)
 
 
 def test_builder_uses_dual_mode_for_native_vision(

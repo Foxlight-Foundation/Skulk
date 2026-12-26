@@ -612,6 +612,14 @@ def test_what_was_asked_for_is_asked_for_again(monkeypatch: pytest.MonkeyPatch) 
             "excluded_install_ids": [KITE3, absent],
         }
     )
+    assignments = video.shard_assignments
+    required = {
+        runner: shard.model_copy(update={"require_sovereign_copy": True})
+        for runner, shard in assignments.runner_to_shard.items()
+    }
+    video = video.model_copy(
+        update={"shard_assignments": assignments.model_copy(update={"runner_to_shard": required})}
+    )
     master, planner = _master(monkeypatch, video)
     _identify(master, THIRD, KITE3)
     _pass(master, connected={LOCAL, THIRD}, dying={video.instance_id})
@@ -622,6 +630,7 @@ def test_what_was_asked_for_is_asked_for_again(monkeypatch: pytest.MonkeyPatch) 
 
     (command,) = planner.commands
     assert command.requested_context_tokens == 32768
+    assert command.require_sovereign_copy
     assert command.engine_order == ["tensorfold-cuda"]
     assert command.excluded_install_ids == sorted([KITE3, absent])
     assert command.excluded_nodes == sorted([LOCAL, THIRD])

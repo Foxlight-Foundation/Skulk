@@ -6,7 +6,7 @@ import type { RawDownloads, RawInstances, RawRunners } from '../../hooks/useClus
 import type { RawNodeResources } from '../../store/endpoints/cluster';
 import type { FleetServingSummary } from '../models/burst';
 import type { InstanceStatus } from '../../types/models';
-import { StoreRegistryTable, type StoreRegistryEntry, type StoreDownloadProgress, type ModelCardInfo, type CompanionInfo, type StoreReconciliationStatus } from '../layout/StoreRegistryTable';
+import { StoreRegistryTable, type LibraryEntry, type StoreRegistryEntry, type StoreDownloadProgress, type ModelCardInfo, type CompanionInfo, type StoreReconciliationStatus } from '../layout/StoreRegistryTable';
 import type { ClusterCardProps, ClusterCardNode } from '../cluster/ClusterCard';
 import { extractErrorDetail, ModelSearchModal, readAcceptedDownload } from './ModelSearchModal';
 import { FiTrash2, FiSearch } from 'react-icons/fi';
@@ -14,6 +14,7 @@ import { Button } from '../common/Button';
 import { addToast } from '../../hooks/useToast';
 import { engineInstallFromPlacement, engineInstallNotice } from '../../utils/engineInstall';
 import { PlacementManager } from '../cluster/PlacementManager';
+import { formatBytes } from '../../utils/format';
 import { useSkulkTranslation } from '../../i18n/tolgee';
 
 interface ModelStorePageProps {
@@ -293,6 +294,9 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
       if (!storePollingDisposedRef.current) setStoreLoading(false);
     }
   }, [refreshStore, scheduleStoreRefresh]);
+
+  const workerBackends = JSON.stringify(Object.values(nodeResources).map(r => [...(r.backends ?? [])].sort()).sort());
+  const library = useSovereignLibrary(loadRegistry, workerBackends);
 
   // A retry can fail again before the next 2s poll ever shows it as live
   // (gated-repository auth failures answer in well under a second), so the
@@ -730,8 +734,19 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
         </PurgeModal>
       )}
 
+      {library.approval && (
+        <LibraryApproval
+          entry={library.approval}
+          onCancel={() => library.setApproval(null)}
+          onApprove={() => {
+            if (library.approval) void library.place(library.approval);
+            library.setApproval(null);
+          }}
+        />
+      )}
       <StoreRegistryTable
           entries={storeEntries}
+          sovereign={library.rows}
           activeDownloads={storeDownloads}
           loading={storeLoading}
           activeModelIds={activeModelIds}
@@ -753,7 +768,10 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
               </Button>
             </>
           }
-          onRefresh={loadRegistry}
+          onRefresh={() => {
+            void loadRegistry();
+            library.reload();
+          }}
           onDelete={handleDelete}
           onLaunch={handleLaunch}
           onStop={handleStop}
@@ -793,9 +811,181 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
   );
 }
 
-// CellContent / CheckIcon were unused dead code — removed during light-theme migration.
+function useSovereignLibrary(refresh: () => void, workerBackends: string) {
+  const { t } = useSkulkTranslation();
+  const [entries, setEntries] = useState<LibraryEntry[]>([]);
+  const [approval, setApproval] = useState<LibraryEntry | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [pending, setPending] = useState('');
+  const [revision, reload] = useState(0);
+  const activeStart = useRef<AbortController | null>(null);
+  useEffect(() => () => activeStart.current?.abort(), []);
+  useEffect(() => {
+    // Refreshing inventory issues new review IDs. Keep the submitted row
+    // stable until the runner is ready or the start has failed.
+    if (pending) return;
+    let current = true;
+    async function read() {
+      try {
+        const response = await fetch('/store/sovereign', { cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        const page = await response.json();
+        if (current) {
+          setEntries(page.models ?? []);
+          setUnavailable(Boolean(page.unavailable));
+        }
+      } catch {
+        if (current) {
+          setEntries([]);
+          setUnavailable(false);
+        }
+      }
+    }
+    void read();
+    const onFocus = () => reload(n => n + 1);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      current = false;
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [revision, workerBackends, pending]);
 
-/* ── Styles ───────────────────────────────────────────── */
+  async function place(entry: LibraryEntry) {
+    if (activeStart.current) return;
+    const controller = new AbortController();
+    activeStart.current = controller;
+    const { signal } = controller;
+    const selection = { review_id: entry.review_id };
+    const post = (path: string, body: object) => fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
+    });
+    setPending(entry.review_id);
+    let missedChecks = 0;
+    try {
+      // A lost acknowledgement is not a refusal. Check the original review
+      // instead of issuing another placement, even if the first reply is lost.
+      let state = 'starting';
+      try {
+        const response = await post('/store/sovereign/place', {
+          ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
+        });
+        const result = await response.json();
+        if (signal.aborted) return;
+        const detail = result?.error?.message ?? result?.detail;
+        if (!response.ok && ['needs_vllm_gpu', 'no_compatible_worker'].includes(detail)) {
+          addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
+          return;
+        }
+        if (!response.ok && detail === 'library_host_unreachable') {
+          addToast({ type: 'error', message: t('downloads.sovereign.disconnected', 'Skulk can’t reach your Library. Check that its computer is online and connected to this cluster.') });
+          return;
+        }
+        if (!response.ok && response.status < 500 && detail !== 'start_unconfirmed') state = 'failed';
+        else if (response.ok && ['ready', 'failed'].includes(result?.state)) state = result.state;
+      } catch {
+        if (signal.aborted) return;
+      }
+      while (state === 'starting') {
+        await new Promise<void>(resolve => {
+          const stop = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, missedChecks ? 5000 : 2000);
+          signal.addEventListener('abort', stop, { once: true });
+        });
+        if (signal.aborted) return;
+        try {
+          const status = await post('/store/sovereign/status', selection);
+          if (!status.ok) throw new Error();
+          const next = (await status.json()).state;
+          if (signal.aborted) return;
+          if (!['ready', 'failed', 'starting'].includes(next)) throw new Error();
+          state = next;
+          missedChecks = 0;
+        } catch {
+          // Losing contact does not cancel an accepted start. Retry only the
+          // status read with the original ID, never the placement itself.
+          if (signal.aborted) return;
+          // An undelivered request can never acquire a status. Release the
+          // controls without claiming failure or repeating the placement.
+          missedChecks += 1;
+          if (missedChecks >= 4) {
+            addToast({ type: 'info', message: t('downloads.sovereign.unconfirmed', 'Skulk couldn’t confirm whether {model} started. Check the Dashboard before trying again.', { model: entry.model_id }) });
+            return;
+          }
+          if (missedChecks === 1) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
+        }
+      }
+      if (state !== 'ready') throw new Error();
+      addToast({ type: 'success', message: t('downloads.sovereign.ready', '{model} is ready', { model: entry.model_id }) });
+    } catch {
+      if (!signal.aborted) addToast({ type: 'error', message: t('downloads.sovereign.failed', 'Skulk couldn’t start this copy. Try again from the Model Store.') });
+    } finally {
+      activeStart.current = null;
+      if (!signal.aborted) {
+        setPending('');
+        refresh();
+      }
+    }
+  }
+
+  function onUse(entry: LibraryEntry) {
+    if (pending) return;
+    if (entry.requires_owner_approval) setApproval(entry);
+    else void place(entry);
+  }
+
+  return {
+    rows: { entries, unavailable, pending, onUse },
+    reload: () => reload(n => n + 1),
+    approval, setApproval, place,
+  };
+}
+
+function LibraryApproval({ entry, onCancel, onApprove }: {
+  entry: LibraryEntry;
+  onCancel: () => void;
+  onApprove: () => void;
+}) {
+  const { t } = useSkulkTranslation();
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+
+  return (
+    <ApprovalDialog ref={dialog} aria-labelledby="library-model" onCancel={onCancel}>
+      <h3 id="library-model">{entry.repository || entry.model_id}</h3>
+      <ModalText>{[entry.quantization, formatBytes(entry.size_bytes), entry.revision.slice(0, 12)].filter(Boolean).join(' · ')}</ModalText>
+      <ModalText>{t('downloads.sovereign.owner', 'Your Library signed this copy. Approving adds it to this cluster as a custom model.')}</ModalText>
+      {entry.repository && entry.repository !== entry.model_id && (
+        <ModalText>{t('downloads.sovereign.alias', 'Name in Skulk: {model}', { model: entry.model_id })}</ModalText>
+      )}
+      <ModalNote>{t('downloads.sovereign.space', 'Skulk uses your saved files. Starting a model may need space for a local copy.')}</ModalNote>
+      <ModalActions>
+        <Button variant="outline" onClick={onCancel}>{t('common.cancel', 'Cancel')}</Button>
+        <Button variant="primary" onClick={onApprove}>{t('downloads.sovereign.approve', 'Approve and start')}</Button>
+      </ModalActions>
+    </ApprovalDialog>
+  );
+}
+
+const ApprovalDialog = styled.dialog`
+  margin: auto;
+  background: ${({ theme }) => theme.colors.surface};
+  color: ${({ theme }) => theme.colors.text};
+  border: 1px solid ${({ theme }) => theme.colors.border};
+  border-radius: ${({ theme }) => theme.radii.lg};
+  padding: 24px;
+  width: min(420px, 90vw);
+  overflow-wrap: anywhere;
+  font-family: ${({ theme }) => theme.fonts.body};
+  h3 { font-size: ${({ theme }) => theme.fontSizes.tableBody}; margin: 0 0 8px; }
+  &::backdrop { background: ${({ theme }) => theme.colors.overlay}; }
+`;
 
 const Container = styled.div`
   padding: 32px;

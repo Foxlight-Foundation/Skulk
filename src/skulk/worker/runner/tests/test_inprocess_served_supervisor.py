@@ -812,3 +812,62 @@ def test_audio_cpp_startup_port_collision_retries_and_preserves_crash_tail(
     with pytest.raises(RuntimeError, match="incompatible audio model weights"):
         srv.start()
     assert attempts == 2
+
+
+async def test_supervisor_shutdown_does_not_block_on_full_cancel_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown must use nonblocking CANCEL_ALL_TASKS delivery when the cancel queue is full."""
+    monkeypatch.delenv("SKULK_INPROCESS_SERVED_RUNNERS", raising=False)
+    teardown_called = threading.Event()
+
+    class _StalledCancelDrainRunner:
+        def __init__(
+            self,
+            bound_instance: BoundInstance,
+            event_sender: MpSender[Event],
+            task_receiver: MpReceiver[Task],
+            cancel_receiver: MpReceiver[TaskId],
+            context_token_limit: int | None = None,
+        ) -> None:
+            del cancel_receiver, context_token_limit
+            self._events = event_sender
+            self._tasks = task_receiver
+            self._events.send(
+                RunnerStatusUpdated(
+                    runner_id=bound_instance.bound_runner_id,
+                    runner_status=RunnerIdle(),
+                )
+            )
+
+        def main(self) -> None:
+            with self._tasks as tasks:
+                for _task in tasks:
+                    pass
+
+        def _teardown_server(self) -> None:
+            teardown_called.set()
+
+    import skulk.worker.runner.llama_server.runner as llama_mod
+
+    monkeypatch.setattr(llama_mod, "Runner", _StalledCancelDrainRunner)
+    bound = _bound_instance("llama_server-vulkan")
+    ev_send, ev_recv = channel[Event]()
+    supervisor = RunnerSupervisor.create(
+        bound_instance=bound,
+        event_sender=ev_send,
+    )
+    # Replace the cancel queue with a capacity-1 full queue that nobody drains.
+    full_cancel_sender, _full_cancel_recv = local_mp_channel[TaskId](max_buffer_size=1)
+    full_cancel_sender.send_nowait(TaskId("already-queued"))
+    supervisor._cancel_sender = full_cancel_sender  # pyright: ignore[reportPrivateUsage]
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(supervisor.run)
+        with anyio.fail_after(2.0):
+            first_event = await ev_recv.receive()
+        assert isinstance(first_event, RunnerStatusUpdated)
+        with anyio.fail_after(3.0):
+            supervisor.shutdown()
+
+    assert teardown_called.is_set()

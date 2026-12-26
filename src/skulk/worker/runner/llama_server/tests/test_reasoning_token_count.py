@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 
 from skulk.shared.types.chunks import TokenChunk, ToolCallChunk
 from skulk.shared.types.common import CommandId, ModelId, NodeId
@@ -447,3 +448,73 @@ def test_channel_marked_prose_answer_to_a_tools_request(monkeypatch: Any) -> Non
     assert usage.completion_tokens_details.reasoning_tokens == len(
         thinking_sent.split()
     )
+
+
+def test_streamed_truncated_tool_call_preserves_length_finish(
+    monkeypatch: Any,
+) -> None:
+    """A streamed tool call truncated by max_tokens must preserve finish_reason=length."""
+    task = _task(tools=True)
+    events: list[object] = []
+    server = _Server(
+        lines=[
+            _line(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"ci'},
+                        }
+                    ]
+                }
+            ),
+            _line({}, finish="length", timings=_timings(25, 9)),
+            "data: [DONE]",
+        ]
+    )
+    runner = _runner(events, monkeypatch, task, server)
+
+    runner._generate_streaming(task, {}, ModelId("m"), task.command_id)
+
+    tool_chunks = [
+        e.chunk
+        for e in events
+        if isinstance(e, ChunkGenerated) and isinstance(e.chunk, ToolCallChunk)
+    ]
+    assert tool_chunks == []
+    assert _terminal(events).finish_reason == "length"
+
+
+def test_streamed_tool_call_without_terminal_finish_raises(monkeypatch: Any) -> None:
+    """An interrupted tool-call stream with no finish_reason must not emit partial calls."""
+    task = _task(tools=True)
+    events: list[object] = []
+    server = _Server(
+        lines=[
+            _line(
+                {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"ci'},
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    runner = _runner(events, monkeypatch, task, server)
+
+    with pytest.raises(RuntimeError, match="ended before tool call finished"):
+        runner._generate_streaming(task, {}, ModelId("m"), task.command_id)
+
+    tool_chunks = [
+        e.chunk
+        for e in events
+        if isinstance(e, ChunkGenerated) and isinstance(e.chunk, ToolCallChunk)
+    ]
+    assert tool_chunks == []

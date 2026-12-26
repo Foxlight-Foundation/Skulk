@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Literal, Self, cast, final
+from typing import Final, Literal, Self, cast, final
 
 import psutil
 from anyio import to_thread
@@ -324,7 +324,7 @@ class NodeIdentity(CamelCaseModel):
     skulk_commit: str = "Unknown"
 
 
-NodeParticipation = Literal["full", "management", "ffn_only"]
+NodeParticipation = Literal["full", "management", "ffn_only", "capability"]
 """How deeply a node participates in inference (Axis 1 of the heterogeneous-
 participation model, #149/#286):
 
@@ -335,7 +335,35 @@ participation model, #149/#286):
   high-latency link).
 - ``ffn_only``: reserved for LARQL slice placement (FFN/expert but not
   attention); not yet honored by the planner.
+- ``capability``: slim capability / App Node; never assigned inference shards,
+  never participates in master election, and never syncs cluster model config.
 """
+
+PROVIDER_RPC_ZENOH: Final = "host:provider_rpc_zenoh_v1"
+"""Namespaced ``hardware_classes`` token advertising unicast Zenoh ``PROVIDER_RPC``.
+
+Carried inside ``NodeResources.hardware_classes`` so mixed-version fleets with
+``extra="forbid"`` accept the advertisement without wire breakage while upgraded
+nodes prefer pure-Zenoh unicast capability RPC over HTTP.
+"""
+
+
+def provider_rpc_classes(
+    *, data_transport: "NodeDataTransport", api_available: bool
+) -> frozenset[str]:
+    """Return the mixed-version ``PROVIDER_RPC`` token for Python Skulk nodes.
+
+    In Python ``skulk``, the ``API`` component hosts the ``PROVIDER_RPC``
+    dispatcher, so Python nodes advertise ``PROVIDER_RPC_ZENOH`` only when both
+    Zenoh and the API host are active. Callers intentionally do **not** require
+    ``api_available=True`` on remote peers, allowing standalone/embedded
+    capability nodes (``skulk-capnode`` / ``skulk-node-sdk``) to advertise
+    ``PROVIDER_RPC_ZENOH`` with ``api_available=False`` and no HTTP listener.
+    """
+    if data_transport == "zenoh" and api_available:
+        return frozenset({PROVIDER_RPC_ZENOH})
+    return frozenset()
+
 
 NodeDataTransport = Literal["gossipsub", "zenoh"]
 """Resolved transport used for node-addressed DATA-plane traffic."""
@@ -606,7 +634,9 @@ class NodeResources(CamelCaseModel):
             engine_builds = {}
         declared = os.environ.get("SKULK_NODE_PARTICIPATION", "full").strip().lower()
         participation: NodeParticipation = (
-            declared if declared in ("full", "management", "ffn_only") else "full"
+            declared
+            if declared in ("full", "management", "ffn_only", "capability")
+            else "full"
         )
         return cls(
             backends=derivation.backends,
@@ -634,7 +664,10 @@ class NodeResources(CamelCaseModel):
                 derivation.backends, facts.engine_package_overhead_bytes, os.environ
             ),
             hardware_classes=hardware_class_inventory(facts)
-            | reservation_reader_classes(),
+            | reservation_reader_classes()
+            | provider_rpc_classes(
+                data_transport=data_transport, api_available=api_available
+            ),
             participation=participation,
             api_available=api_available,
             data_transport=data_transport,

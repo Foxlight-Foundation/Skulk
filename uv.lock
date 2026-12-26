@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin'",
@@ -530,11 +530,32 @@ wheels = [
 ]
 
 [[package]]
+name = "foxlight-card-compiler"
+version = "1.0.5"
+source = { url = "https://wheels.foxlight.ai/wheels/foxlight_card_compiler-1.0.5-py3-none-any.whl" }
+dependencies = [
+    { name = "jinja2" },
+    { name = "pydantic" },
+    { name = "tomlkit" },
+]
+wheels = [
+    { url = "https://wheels.foxlight.ai/wheels/foxlight_card_compiler-1.0.5-py3-none-any.whl", hash = "sha256:e711464488e92a3cb2c3c6b43c8bd3a59195ed1f13e3e87b221ab1852d58dc0f" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jinja2", specifier = ">=3.1,<4" },
+    { name = "pydantic", specifier = ">=2.12,<3" },
+    { name = "tomlkit", specifier = ">=0.13,<1" },
+]
+
+[[package]]
 name = "foxlight-model-preservation"
-version = "0.41.1"
-source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=b087f0d9cbae2a9d13e201be0f78918fad857d89#b087f0d9cbae2a9d13e201be0f78918fad857d89" }
+version = "1.1.0"
+source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=6cc0895bb6804f8424575c44972c6af9ffa64821#6cc0895bb6804f8424575c44972c6af9ffa64821" }
 dependencies = [
     { name = "cryptography" },
+    { name = "foxlight-card-compiler" },
     { name = "jsonschema" },
     { name = "pydantic" },
     { name = "rfc8785" },
@@ -2523,7 +2544,7 @@ wheels = [
 
 [[package]]
 name = "skulk"
-version = "2.5.1"
+version = "2.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -2533,6 +2554,7 @@ dependencies = [
     { name = "ddgs" },
     { name = "fastapi" },
     { name = "filelock" },
+    { name = "foxlight-card-compiler" },
     { name = "foxlight-model-preservation", extra = ["peer"] },
     { name = "httpx" },
     { name = "huggingface-hub" },
@@ -2607,7 +2629,8 @@ requires-dist = [
     { name = "ddgs", specifier = ">=9.6.1" },
     { name = "fastapi", specifier = ">=0.116.1" },
     { name = "filelock", specifier = ">=3.18.0" },
-    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=b087f0d9cbae2a9d13e201be0f78918fad857d89" },
+    { name = "foxlight-card-compiler", url = "https://wheels.foxlight.ai/wheels/foxlight_card_compiler-1.0.5-py3-none-any.whl" },
+    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=6cc0895bb6804f8424575c44972c6af9ffa64821" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.8.0" },
     { name = "hypercorn", specifier = ">=0.18.0" },

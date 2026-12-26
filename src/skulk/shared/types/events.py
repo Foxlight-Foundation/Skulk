@@ -1,17 +1,13 @@
 from datetime import datetime
-from typing import Annotated, Literal, cast, final, get_args
+from typing import Annotated, Literal, cast, final
 
 from pydantic import (
     ConfigDict,
     Field,
-    GetCoreSchemaHandler,
-    GetJsonSchemaHandler,
     JsonValue,
     field_validator,
     model_validator,
 )
-from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import core_schema
 
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.topology import Connection
@@ -56,7 +52,12 @@ from skulk.utils.info_gatherer.info_gatherer import (
     NodeNetworkInterfaces,
     ThunderboltBridgeInfo,
 )
-from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel, TaggedModel
+from skulk.utils.pydantic_ext import (
+    CamelCaseModel,
+    FrozenModel,
+    TaggedModel,
+    tagged_union_dispatch,
+)
 
 
 class EventId(Id):
@@ -842,51 +843,10 @@ def is_persistable_control_event(event: Event) -> bool:
     return isinstance(event, _PERSISTED_CONTROL_EVENT_TYPES)
 
 
-class _EventDispatch:
-    """Use the existing single-key TaggedModel envelope to select a validator.
-
-    Keep Pydantic's full union for legacy unwrapped inputs and local snapshot
-    hydration. Registering StateSnapshotHydrated twice makes Pydantic emit a
-    JSON schema reference to the non-JSON rustworkx graph inside State.
-    """
-
-    @classmethod
-    def __get_pydantic_core_schema__(
-        cls, source: object, handler: GetCoreSchemaHandler
-    ) -> core_schema.CoreSchema:
-        original = handler(source)
-        choices: dict[str, core_schema.CoreSchema] = {
-            variant.__name__: handler.generate_schema(variant)
-            for variant in cast(tuple[type[BaseEvent], ...], get_args(Event))
-            if variant is not StateSnapshotHydrated
-        }
-
-        def tag(value: object) -> str:
-            if isinstance(value, BaseEvent):
-                key = type(value).__name__
-            elif isinstance(value, dict):
-                envelope = cast(dict[object, object], value)
-                if len(envelope) != 1:
-                    return ""
-                key = next(iter(envelope))
-            else:
-                return ""
-            return key if isinstance(key, str) and key in choices else ""
-
-        choices[""] = original
-        return core_schema.tagged_union_schema(choices, tag)
-
-    @classmethod
-    def __get_pydantic_json_schema__(
-        cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
-    ) -> JsonSchemaValue:
-        if schema["type"] == "tagged-union":
-            # Keep the original public union schema in both JSON modes.
-            return handler(schema["choices"][""])
-        return handler(schema)
-
-
-WireEvent = Annotated[Event, _EventDispatch]
+WireEvent = Annotated[
+    Event,
+    tagged_union_dispatch(Event, exclude=(StateSnapshotHydrated,)),
+]
 
 
 class IndexedEvent(CamelCaseModel):

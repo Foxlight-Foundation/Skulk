@@ -14,6 +14,7 @@ import anyio
 from anyio import (
     BrokenResourceError,
     ClosedResourceError,
+    WouldBlock,
     to_thread,
 )
 from loguru import logger
@@ -80,6 +81,7 @@ from skulk.shared.types.worker.runners import (
     RunnerFailed,
     RunnerIdle,
     RunnerLoading,
+    RunnerReady,
     RunnerRunning,
     RunnerShuttingDown,
     RunnerStatus,
@@ -515,6 +517,8 @@ class RunnerSupervisor:
     _trace_sender: "Sender[TraceDataPacket] | None" = None
     _tg: TaskGroup = field(default_factory=TaskGroup, init=False)
     status: RunnerStatus = field(default_factory=RunnerIdle, init=False)
+    reached_ready: bool = field(default=False, init=False)
+    """Whether this runner ever finished loading and reported itself ready."""
     pending: dict[TaskId, anyio.Event] = field(default_factory=dict, init=False)
     _terminal_waiters: dict[TaskId, anyio.Event] = field(
         default_factory=dict, init=False
@@ -678,7 +682,7 @@ class RunnerSupervisor:
                 context_token_limit=context_token_limit,
             )
         else:
-            ev_send, ev_recv = mp_channel[Event]()
+            ev_send, ev_recv = mp_channel[Event](max_buffer_size=1024)
             diag_send, diag_recv = mp_channel[RunnerDiagnosticUpdate](
                 max_buffer_size=256
             )
@@ -687,7 +691,7 @@ class RunnerSupervisor:
             # upstream has already gone wrong -- and then send_async parks in its
             # worker thread (backpressure) instead of growing runner memory silently.
             task_sender, task_recv = mp_channel[Task](max_buffer_size=256)
-            cancel_sender, cancel_recv = mp_channel[TaskId]()
+            cancel_sender, cancel_recv = mp_channel[TaskId](max_buffer_size=256)
             realtime_audio_sender, realtime_audio_recv = mp_channel[
                 RealtimeAudioInputFrame
             ](max_buffer_size=256)
@@ -987,8 +991,14 @@ class RunnerSupervisor:
                         self._realtime_audio_sender.close()
                 with contextlib.suppress(ClosedResourceError):
                     self._event_sender.close()
-                with contextlib.suppress(ClosedResourceError):
-                    self._cancel_sender.send(CANCEL_ALL_TASKS)
+                try:
+                    self._cancel_sender.send_nowait(CANCEL_ALL_TASKS)
+                except ClosedResourceError:
+                    pass
+                except WouldBlock:
+                    logger.warning(
+                        "Runner cancel queue full during shutdown; proceeding to process termination"
+                    )
                 with contextlib.suppress(ClosedResourceError):
                     self._cancel_sender.close()
 
@@ -1224,6 +1234,8 @@ class RunnerSupervisor:
                     if isinstance(event, RunnerStatusUpdated):
                         self._note_load_end(event.runner_status)
                         self.status = event.runner_status
+                        if isinstance(event.runner_status, RunnerReady):
+                            self.reached_ready = True
                         self._first_status_reported = True
                         self._status_since = _now_utc_iso()
                         self._status_since_monotonic = time.monotonic()

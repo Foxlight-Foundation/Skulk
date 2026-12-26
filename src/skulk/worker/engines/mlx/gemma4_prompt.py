@@ -62,6 +62,18 @@ def _render_gemma4_content(content: object, role: str) -> str:
     return "".join(parts)
 
 
+def gemma4_has_no_empty_thought_channel(tokenizer: object) -> bool:
+    """Whether the model's own template opens a reply without a thought channel.
+
+    The larger Gemma 4 models are told to skip thinking with an empty channel.
+    E2B and E4B are not: given one, they write their thoughts as the answer and
+    close the channel a second time.
+    """
+    template = cast(object, getattr(tokenizer, "chat_template", None))
+    # The template is Jinja source: its line break is a backslash and an "n".
+    return isinstance(template, str) and r"<|channel>thought\n<channel|>" not in template
+
+
 def render_gemma4_prompt(
     messages: list[GemmaMessage],
     *,

@@ -306,7 +306,9 @@ GenerationChunk = (
     | MusicEditingChunk
 )
 
-WireGenerationChunk = Annotated[GenerationChunk, tagged_union_dispatch(GenerationChunk)]
+WireGenerationChunk = Annotated[
+    GenerationChunk, tagged_union_dispatch(GenerationChunk, lazy=False)
+]
 
 
 class DataChunk(CamelCaseModel):

@@ -108,3 +108,28 @@ def test_rejection_message_carries_the_wire_sentinel():
     assert "200" in str(excinfo.value)
     assert "50" in str(excinfo.value)
     assert "100" in str(excinfo.value)
+
+
+def test_omitted_max_tokens_with_no_operator_ceiling_uses_full_remaining_context():
+    assert (
+        admit_max_tokens(
+            prompt_tokens=500,
+            requested_max_output_tokens=None,
+            default_max_output_tokens=None,
+            context_token_limit=32768,
+        )
+        == 32268
+    )
+
+
+def test_omitted_max_tokens_with_no_limit_and_no_ceiling_uses_fallback():
+    assert (
+        admit_max_tokens(
+            prompt_tokens=500,
+            requested_max_output_tokens=None,
+            default_max_output_tokens=None,
+            context_token_limit=None,
+            fallback_max_output_tokens=32768,
+        )
+        == 32768
+    )

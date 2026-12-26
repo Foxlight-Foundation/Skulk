@@ -95,6 +95,14 @@ describe('MarkdownContent', () => {
     }
   });
 
+  it('shows each formula once, keeping the accessible copy out of sight', async () => {
+    const el = await renderMarkdown('Euler: $a^2$');
+    const copy = el.querySelector<HTMLElement>('.katex-mathml')!;
+    expect(getComputedStyle(copy).position).toBe('absolute');
+    expect(copy.getBoundingClientRect().width).toBeLessThanOrEqual(1);
+    expect(getComputedStyle(el.querySelector('.katex')!).fontFamily).toContain('KaTeX_Main');
+  });
+
   it('escapes and sanitizes raw math content when KaTeX throws', async () => {
     vi.spyOn(katex, 'renderToString').mockImplementation(() => {
       throw new Error('forced KaTeX failure');
@@ -106,5 +114,52 @@ describe('MarkdownContent', () => {
     expect(el.querySelector('img')).toBeNull();
     const fallback = el.querySelector('.mc-math-error');
     expect(fallback?.textContent).toContain('<img src=x onerror="window.__skulkMathXss=1">');
+  });
+
+  it('defers syntax highlighting on an open streaming fence and highlights once streaming completes', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    const openStreamingCode = '```python\ndef hello(name):\n    return f"hi {name}"';
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={openStreamingCode} isStreaming />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('code.hljs')?.textContent).toContain('def hello(name):');
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
+
+    const closedCode = `${openStreamingCode}\n\`\`\``;
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={closedCode} isStreaming={false} />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBeGreaterThan(0);
+  });
+
+  it('defers highlighting on open streaming fences with trailing newlines or indentation', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    const openWithTrailingNewline = '  ```python\n  def foo():\n      return 1\n';
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={openWithTrailingNewline} isStreaming />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('code.hljs')?.textContent).toContain('def foo():');
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
   });
 });

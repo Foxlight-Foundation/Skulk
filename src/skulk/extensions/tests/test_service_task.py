@@ -77,8 +77,13 @@ _RELOADS = _SERVES.replace(
     "    time.sleep(0.05)\n"
     # The real manager stops half a second after it has answered.
     "time.sleep(0.5)\n"
-    "os.remove(os.path.join(root, 'ready'))\n"
-    "os.remove(os.path.join(root, 'reload'))\n",
+    # Windows removes nothing that is open, and setup may be reading 'ready'.
+    "for name in ('ready', 'reload'):\n"
+    "    while os.path.exists(os.path.join(root, name)):\n"
+    "        try:\n"
+    "            os.remove(os.path.join(root, name))\n"
+    "        except PermissionError:\n"
+    "            time.sleep(0.01)\n",
 )
 
 

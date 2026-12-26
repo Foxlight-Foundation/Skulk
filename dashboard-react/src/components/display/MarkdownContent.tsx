@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { copyToClipboard } from '../../utils/clipboard';
 import DOMPurify from 'dompurify';
 import { Marked } from 'marked';
 import hljs from 'highlight.js';
 import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import styled from 'styled-components';
 import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
 
@@ -49,6 +50,8 @@ const INITIAL_MARKDOWN_SANITIZE_CONFIG = {
 export interface MarkdownContentProps {
   content: string;
   className?: string;
+  /** True while tokens are actively streaming into this message. */
+  isStreaming?: boolean;
 }
 
 /* ================================================================
@@ -57,6 +60,57 @@ export interface MarkdownContentProps {
 
 interface ProcessedMarkdown {
   html: string;
+}
+
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 256;
+const highlightCache = new Map<string, string>();
+const COMMON_AUTO_LANGUAGES = [
+  'python', 'typescript', 'javascript', 'rust', 'bash', 'json', 'yaml', 'sql',
+  'xml', 'css', 'go', 'cpp', 'c', 'java', 'markdown', 'ini', 'diff', 'dockerfile',
+  'swift', 'shell',
+];
+
+function cachedHighlight(text: string, lang: string | null | undefined, allowAuto: boolean): string {
+  const normalizedLang = lang?.trim() || '';
+  const hasKnownLang = Boolean(normalizedLang && hljs.getLanguage(normalizedLang));
+  if (!hasKnownLang && !allowAuto) {
+    return escapeHtml(text);
+  }
+  const cacheKey = `${hasKnownLang ? normalizedLang : '*'}\0${text}`;
+  const cached = highlightCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let highlighted: string;
+  try {
+    highlighted = hasKnownLang
+      ? hljs.highlight(text, { language: normalizedLang }).value
+      : hljs.highlightAuto(text, COMMON_AUTO_LANGUAGES).value;
+  } catch {
+    highlighted = escapeHtml(text);
+  }
+  if (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+    const oldestKey = highlightCache.keys().next().value;
+    if (oldestKey !== undefined) highlightCache.delete(oldestKey);
+  }
+  highlightCache.set(cacheKey, highlighted);
+  return highlighted;
+}
+
+function isUnclosedFencedCodeRaw(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const lines = raw.split('\n');
+  const openMatch = lines[0]?.match(/^[ \t]*(`{3,}|~{3,})/);
+  if (!openMatch) return false;
+  const fenceChar = openMatch[1][0];
+  const fenceLen = openMatch[1].length;
+  const closePattern = fenceChar === '`' ? /^`+$/ : /^~+$/;
+  for (let i = lines.length - 1; i >= 1; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed.length === 0) continue;
+    return !(closePattern.test(trimmed) && trimmed.length >= fenceLen);
+  }
+  return true;
 }
 
 function escapeHtml(value: string): string {
@@ -68,12 +122,16 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function processMarkdown(content: string, t: SkulkTranslate): ProcessedMarkdown {
+function processMarkdown(content: string, t: SkulkTranslate, isStreaming = false): ProcessedMarkdown {
   const mathExpressions = new Map<string, { content: string; displayMode: boolean }>();
   let mathCounter = 0;
 
   // --- LaTeX preprocessing ---
   function preprocessLaTeX(text: string): string {
+    // Fast path: skip LaTeX regex passes when neither '$' nor '\begin{' / '\doc' appears.
+    if (!text.includes('$') && !text.includes('\\')) {
+      return text;
+    }
     // Protect code blocks
     const codeBlocks: string[] = [];
     let processed = text.replace(/```[\s\S]*?```/g, (match) => {
@@ -118,34 +176,36 @@ function processMarkdown(content: string, t: SkulkTranslate): ProcessedMarkdown 
   }
 
   // --- Marked setup ---
+  const preprocessed = preprocessLaTeX(content);
+  const copyLabel = escapeHtml(t('markdown.copy', 'Copy'));
+
   const marked = new Marked();
   marked.use({
     renderer: {
-      code({ text, lang }: { text: string; lang?: string | null }) {
-        let highlighted: string;
-        try {
-          highlighted = lang && hljs.getLanguage(lang)
-            ? hljs.highlight(text, { language: lang }).value
-            : hljs.highlightAuto(text).value;
-        } catch {
-          highlighted = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        }
+      code({ text, lang, raw }: { text: string; lang?: string | null; raw?: string }) {
+        const isLiveTrailingBlock = isStreaming && isUnclosedFencedCodeRaw(raw);
+        const highlighted = isLiveTrailingBlock
+          ? escapeHtml(text)
+          : cachedHighlight(text, lang, !isStreaming);
         const langLabel = escapeHtml(lang || 'code');
-        return `<div class="mc-code-block"><div class="mc-code-header"><span class="mc-code-lang">${langLabel}</span><button class="mc-copy-btn" data-code="${encodeURIComponent(text)}">${escapeHtml(t('markdown.copy', 'Copy'))}</button></div><pre><code class="hljs">${highlighted}</code></pre></div>`;
+        return `<div class="mc-code-block"><div class="mc-code-header"><span class="mc-code-lang">${langLabel}</span><button class="mc-copy-btn" data-code="${encodeURIComponent(text)}">${copyLabel}</button></div><pre><code class="hljs">${highlighted}</code></pre></div>`;
       },
       codespan({ text }: { text: string }) {
-        const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const escaped = escapeHtml(text);
         return `<code class="mc-inline-code">${escaped}</code>`;
       },
     },
   });
 
   // Process
-  const preprocessed = preprocessLaTeX(content);
   let html = DOMPurify.sanitize(
     marked.parse(preprocessed) as string,
     INITIAL_MARKDOWN_SANITIZE_CONFIG,
   );
+
+  if (mathExpressions.size === 0) {
+    return { html };
+  }
 
   // Render math expressions
   for (const [key, { content: mathContent, displayMode }] of mathExpressions) {
@@ -309,10 +369,17 @@ const Container = styled.div`
    Component
    ================================================================ */
 
-export function MarkdownContent({ content, className }: MarkdownContentProps) {
+export const MarkdownContent = memo(function MarkdownContent({
+  content,
+  className,
+  isStreaming = false,
+}: MarkdownContentProps) {
   const { t } = useSkulkTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
-  const processed = useMemo(() => processMarkdown(content, t), [content, t]);
+  const processed = useMemo(
+    () => processMarkdown(content, t, isStreaming),
+    [content, t, isStreaming],
+  );
 
   const handleClick = useCallback((e: MouseEvent) => {
     const target = e.target as HTMLElement;
@@ -340,4 +407,4 @@ export function MarkdownContent({ content, className }: MarkdownContentProps) {
       dangerouslySetInnerHTML={{ __html: processed.html }}
     />
   );
-}
+});

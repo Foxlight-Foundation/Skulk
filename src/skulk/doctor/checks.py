@@ -110,7 +110,11 @@ def _declared_participation() -> str:
     the same effective role the runtime will actually use for placement.
     """
     declared = os.environ.get("SKULK_NODE_PARTICIPATION", "full").strip().lower()
-    return declared if declared in ("full", "management", "ffn_only") else "full"
+    return (
+        declared
+        if declared in ("full", "management", "ffn_only", "capability")
+        else "full"
+    )
 
 
 def _provisioning_fix_applicable(facts: NodeFacts) -> bool:

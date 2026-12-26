@@ -63,6 +63,28 @@ export default defineConfig({
       }
     }, {
       extends: true,
+      test: {
+        // Safari and every iPhone browser run WebKit, which handles focus and
+        // input differently from Chromium (a pressed button is not focused).
+        // These suites run there too, at a phone's size with touch input.
+        name: 'webkit-phone',
+        include: [
+          'src/components/common/PluginSummaryCard.test.tsx',
+          'src/components/chat/ChatMessages.test.tsx',
+          'src/components/display/MarkdownContent.test.tsx',
+        ],
+        browser: {
+          enabled: true,
+          headless: true,
+          provider: playwright({ contextOptions: { isMobile: true, hasTouch: true } }),
+          instances: [{
+            browser: 'webkit',
+            viewport: { width: 390, height: 844 },
+          }]
+        }
+      }
+    }, {
+      extends: true,
       plugins: [
       // The plugin will run tests for the stories defined in your Storybook config
       // See options at: https://storybook.js.org/docs/next/writing-tests/integrations/vitest-addon#storybooktest

@@ -441,3 +441,24 @@ def test_exact_placement_rejects_card_deleted_before_master_order(
 
     with pytest.raises(PlacementModelCardIdentityError, match="no longer present"):
         master._require_ordered_create_instance_card(command)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_owner_approval_cannot_replace_a_concurrent_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exact owner review never grants authority over a competing custom card."""
+    _hide_signed_registry(monkeypatch)
+    master = _master()
+    first = _card("org/owner-copy")
+    competing = first.model_copy(update={"source_revision": "a" * 40})
+
+    def submit(card: ModelCard) -> bool:
+        return (
+            master._order_custom_model_card_add(  # pyright: ignore[reportPrivateUsage]
+                AddCustomModelCard(model_card=card, require_absent_or_identical=True)
+            )
+            is not None
+        )
+
+    assert submit(first) and submit(first)
+    assert not submit(competing)

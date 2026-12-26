@@ -8,7 +8,7 @@ from skulk.main import (
 )
 from skulk.shared.models.package_residency import RESERVATION_READER
 from skulk.shared.types.common import NodeId
-from skulk.shared.types.profiling import NodeResources
+from skulk.shared.types.profiling import PROVIDER_RPC_ZENOH, NodeResources
 from skulk.shared.types.telemetry import NodeTelemetry
 from skulk.utils.channels import channel
 
@@ -41,7 +41,10 @@ async def test_management_node_advertises_transport_without_placement(
             assert telemetry.info.api_available is True
             assert telemetry.info.participation == "management"
             assert telemetry.info.backends == frozenset()
-            assert (RESERVATION_READER in telemetry.info.hardware_classes) == (not disabled)
+            assert (RESERVATION_READER in telemetry.info.hardware_classes) == (
+                not disabled
+            )
+            assert PROVIDER_RPC_ZENOH in telemetry.info.hardware_classes
             task_group.cancel_scope.cancel()
 
 
@@ -144,7 +147,9 @@ async def test_management_node_publishes_capability_nodes_and_empty_withdrawal()
             tasks.cancel_scope.cancel()
 
 
-async def test_management_node_republishes_unchanged_snapshot_for_late_joiners() -> None:
+async def test_management_node_republishes_unchanged_snapshot_for_late_joiners() -> (
+    None
+):
     """A non-empty snapshot is resent on the republish cadence even when unchanged."""
     from skulk.shared.types.capability_nodes import CapabilityNodeSummary
     from skulk.utils.info_gatherer.info_gatherer import NodeCapabilityNodes

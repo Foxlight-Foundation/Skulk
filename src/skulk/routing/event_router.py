@@ -17,7 +17,15 @@ from skulk.shared.types.events import (
     IndexedEvent,
     LocalForwarderEvent,
     NodeGatheredInfo,
+    NodeTimedOut,
+    RunnerStatusUpdated,
     StateSnapshotHydrated,
+    TaskAcknowledged,
+    TaskDeleted,
+    TaskStatusUpdated,
+    TestEvent,
+    TopologyEdgeCreated,
+    TopologyEdgeDeleted,
     is_persistable_control_event,
 )
 from skulk.shared.types.state_sync import (
@@ -31,6 +39,21 @@ from skulk.utils.task_group import TaskGroup
 
 _MAX_LOCAL_CONTROL_FRAME_BYTES = 8 * 1024 * 1024 - 4096
 """Leave framing/global-envelope headroom below Rust's 8-MiB gossipsub limit."""
+
+# Fixed-shape lifecycle events that cannot plausibly approach the 8 MiB frame
+# ceiling unless carrying an unusually large error message. Skipping the
+# pre-admission LocalForwarderEvent JSON dump for these eliminates a redundant
+# serialization on every hot control transition (still measured accurately in
+# EventRouter._ingest for pending-byte budgeting).
+_SMALL_FIXED_CONTROL_EVENTS = (
+    TestEvent,
+    TaskAcknowledged,
+    TaskDeleted,
+    TaskStatusUpdated,
+    NodeTimedOut,
+    TopologyEdgeCreated,
+    TopologyEdgeDeleted,
+)
 
 
 @final
@@ -54,6 +77,16 @@ class _LocalEventSender(Sender[Event]):
         """Validate the wire budget and report oversize to the actual producer."""
         if self._closed:
             raise ClosedResourceError
+        if _MAX_LOCAL_CONTROL_FRAME_BYTES >= 131072 and (
+            isinstance(item, _SMALL_FIXED_CONTROL_EVENTS)
+            or (
+                isinstance(item, RunnerStatusUpdated)
+                and len(getattr(item.runner_status, "error_message", None) or "")
+                < 65536
+            )
+        ):
+            super().send_nowait(item)
+            return
         frame = LocalForwarderEvent(
             # Account for a full-width long-lived producer counter up front;
             # actual admission must not reject a near-limit event just because

@@ -1,13 +1,15 @@
+import contextlib
 import os
 import re
 import shutil
 import sys
+import time
 import tomllib
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import Self, cast
+from typing import Any, Self, cast
 
 import anyio
 import psutil
@@ -84,6 +86,12 @@ IS_DARWIN = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_WINDOWS = sys.platform == "win32"
 
+_MACTOP_SILENCE_SECONDS = 30.0
+"""Shortest silence after which a running mactop counts as stuck."""
+
+_MACTOP_RESTART_CAP_SECONDS = 10.0
+"""Longest wait before trying a failing mactop again."""
+
 _HOMEBREW_MACTOP_PATHS: tuple[str, ...] = (
     "/opt/homebrew/bin/mactop",
     "/usr/local/bin/mactop",
@@ -155,16 +163,161 @@ async def _psutil_memory_sample(*, override_memory: int | None) -> MemoryUsage:
     return MemoryUsage.from_psutil(override_memory=override_memory)
 
 
-async def _read_mach_memory_categories() -> MachMemoryCategories | None:
-    """One ``vm_stat`` snapshot of Mach page categories, or ``None`` on failure.
+def _read_mach_memory_categories_ctypes() -> MachMemoryCategories | None:
+    """Read Mach VM statistics directly via ``host_statistics64`` (zero subprocesses)."""
+    if not IS_DARWIN:
+        return None
+    import ctypes
 
-    Runs once per mactop sample (1 s cadence); ``vm_stat`` is a single
-    ``host_statistics64`` call, a few milliseconds. Failures (binary missing,
-    non-zero exit, format drift) degrade to ``None`` so telemetry falls back to
-    mactop's raw availability instead of flapping — logged once, not at the
-    sample cadence.
+    class _VmStatistics64(ctypes.Structure):
+        _fields_ = [
+            ("free_count", ctypes.c_uint32),
+            ("active_count", ctypes.c_uint32),
+            ("inactive_count", ctypes.c_uint32),
+            ("wire_count", ctypes.c_uint32),
+            ("zero_fill_count", ctypes.c_uint64),
+            ("reactivations", ctypes.c_uint64),
+            ("pageins", ctypes.c_uint64),
+            ("pageouts", ctypes.c_uint64),
+            ("faults", ctypes.c_uint64),
+            ("cow_faults", ctypes.c_uint64),
+            ("lookups", ctypes.c_uint64),
+            ("hits", ctypes.c_uint64),
+            ("purges", ctypes.c_uint64),
+            ("purgeable_count", ctypes.c_uint32),
+            ("speculative_count", ctypes.c_uint32),
+            ("decompressions", ctypes.c_uint64),
+            ("compressions", ctypes.c_uint64),
+            ("swapins", ctypes.c_uint64),
+            ("swapouts", ctypes.c_uint64),
+            ("compressor_page_count", ctypes.c_uint32),
+            ("throttled_count", ctypes.c_uint32),
+            ("external_page_count", ctypes.c_uint32),
+            ("internal_page_count", ctypes.c_uint32),
+            ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+        ]
+
+    try:
+        libc = _darwin_libc()
+        if libc is None:
+            return None
+        host = int(cast(int, libc.mach_host_self()))  # pyright: ignore[reportAny]
+        page_size = ctypes.c_size_t(0)
+        if (
+            int(cast(int, libc.host_page_size(host, ctypes.byref(page_size)))) != 0  # pyright: ignore[reportAny]
+            or page_size.value <= 0
+        ):
+            return None
+        stat = _VmStatistics64()
+        count = ctypes.c_uint32(ctypes.sizeof(stat) // 4)
+        # HOST_VM_INFO64 = 4
+        if (
+            int(
+                cast(
+                    int,
+                    libc.host_statistics64(  # pyright: ignore[reportAny]
+                        host, 4, ctypes.byref(stat), ctypes.byref(count)
+                    ),
+                )
+            )
+            != 0
+        ):
+            return None
+        ps = int(page_size.value)
+        internal_pages = int(cast(int, stat.internal_page_count))  # pyright: ignore[reportAny]
+        purgeable_pages = int(cast(int, stat.purgeable_count))  # pyright: ignore[reportAny]
+        wired_pages = int(cast(int, stat.wire_count))  # pyright: ignore[reportAny]
+        compressor_pages = int(cast(int, stat.compressor_page_count))  # pyright: ignore[reportAny]
+        anon_pages = max(0, internal_pages - purgeable_pages)
+        return MachMemoryCategories(
+            wired_bytes=wired_pages * ps,
+            anonymous_bytes=anon_pages * ps,
+            compressor_bytes=compressor_pages * ps,
+        )
+    except Exception:  # noqa: BLE001 - fall back to vm_stat subprocess on any ctypes failure
+        return None
+
+
+_cached_darwin_libc: object | None = None
+_cached_darwin_libc_loaded: bool = False
+
+
+def _darwin_libc() -> Any | None:  # pyright: ignore[reportExplicitAny]
+    global _cached_darwin_libc, _cached_darwin_libc_loaded  # noqa: PLW0603
+    if _cached_darwin_libc_loaded:
+        return _cached_darwin_libc
+    _cached_darwin_libc_loaded = True
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.mach_host_self.restype = ctypes.c_uint32
+        libc.host_page_size.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        libc.host_page_size.restype = ctypes.c_int
+        libc.host_statistics64.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        libc.host_statistics64.restype = ctypes.c_int
+        _cached_darwin_libc = libc
+    except Exception:  # noqa: BLE001
+        _cached_darwin_libc = None
+    return _cached_darwin_libc
+
+
+_HARDWARE_PORTS_CACHE_TTL_SECONDS = 60.0
+_hardware_ports_cache_ifaces: frozenset[str] | None = None
+_hardware_ports_cache_time: float = 0.0
+_hardware_ports_cache_output: str | None = None
+
+
+async def _get_cached_hardware_ports_output() -> str | None:
+    """Run ``networksetup -listallhardwareports`` only when network interfaces change."""
+    global _hardware_ports_cache_ifaces, _hardware_ports_cache_time, _hardware_ports_cache_output  # noqa: PLW0603
+    now = time.monotonic()
+    try:
+        current_ifaces = frozenset(psutil.net_if_addrs().keys())
+    except Exception:  # noqa: BLE001
+        current_ifaces = None
+    if (
+        _hardware_ports_cache_output is not None
+        and current_ifaces is not None
+        and current_ifaces == _hardware_ports_cache_ifaces
+        and (now - _hardware_ports_cache_time) < _HARDWARE_PORTS_CACHE_TTL_SECONDS
+    ):
+        return _hardware_ports_cache_output
+    result = await anyio.run_process(
+        ["networksetup", "-listallhardwareports"],
+        check=False,
+    )
+    if result.returncode != 0:
+        logger.warning(
+            f"networksetup -listallhardwareports failed with code "
+            f"{result.returncode}: {result.stderr.decode()}"
+        )
+        return None
+    output = result.stdout.decode("utf-8", errors="replace")
+    _hardware_ports_cache_ifaces = current_ifaces
+    _hardware_ports_cache_time = now
+    _hardware_ports_cache_output = output
+    return output
+
+
+async def _read_mach_memory_categories() -> MachMemoryCategories | None:
+    """One snapshot of Mach page categories, or ``None`` on failure.
+
+    Prefers direct ``host_statistics64`` via ctypes (zero subprocess spawns at
+    1 Hz) and falls back to ``vm_stat`` if ctypes fails.
     """
     global _vm_stat_failure_logged
+    direct = _read_mach_memory_categories_ctypes()
+    if direct is not None:
+        return direct
     try:
         result = await anyio.run_process(["vm_stat"], check=False)
     except OSError as error:
@@ -198,18 +351,9 @@ async def _get_thunderbolt_devices() -> set[str] | None:
 
     Returns None if the networksetup command fails.
     """
-    result = await anyio.run_process(
-        ["networksetup", "-listallhardwareports"],
-        check=False,
-    )
-    if result.returncode != 0:
-        logger.warning(
-            f"networksetup -listallhardwareports failed with code "
-            f"{result.returncode}: {result.stderr.decode()}"
-        )
+    output = await _get_cached_hardware_ports_output()
+    if output is None:
         return None
-
-    output = result.stdout.decode()
     thunderbolt_devices: set[str] = set()
     current_port: str | None = None
 
@@ -463,7 +607,7 @@ class RdmaCtlStatus(TaggedModel):
 
     @classmethod
     async def gather(cls) -> Self | None:
-        if not IS_DARWIN or shutil.which("rdma_ctl") is None:
+        if not IS_DARWIN or _rdma_ctl_path() is None:
             return None
         try:
             with anyio.fail_after(5):
@@ -478,6 +622,11 @@ class RdmaCtlStatus(TaggedModel):
         if "disabled" in output:
             return cls(enabled=False, interfaces_present=False)
         return None
+
+
+@cache
+def _rdma_ctl_path() -> str | None:
+    return shutil.which("rdma_ctl")
 
 
 def _rdma_interfaces_exist() -> bool:
@@ -743,15 +892,13 @@ class NodeDiskUsage(TaggedModel):
 
 
 async def _gather_iface_map() -> dict[str, str] | None:
-    proc = await anyio.run_process(
-        ["networksetup", "-listallhardwareports"], check=False
-    )
-    if proc.returncode != 0:
+    output = await _get_cached_hardware_ports_output()
+    if output is None:
         return None
 
     ports: dict[str, str] = {}
     port = ""
-    for line in proc.stdout.decode("utf-8").split("\n"):
+    for line in output.split("\n"):
         if line.startswith("Hardware Port:"):
             port = line.split(": ")[1]
         elif line.startswith("Device:"):
@@ -1137,20 +1284,29 @@ class InfoGatherer:
                 logger.warning(f"Error gathering Thunderbolt data: {e}")
             await anyio.sleep(self.system_profiler_interval)
 
-    async def _monitor_memory_usage(self):
+    async def _send_basic_memory_sample(self) -> None:
+        """Send one memory reading that needs no monitoring tool.
+
+        Honors ``OVERRIDE_MEMORY_MB``. A closed consumer channel propagates as
+        the stop signal it is; callers handle any other failure.
+        """
         override_memory_env = os.getenv("OVERRIDE_MEMORY_MB")
-        override_memory: int | None = (
-            Memory.from_mb(int(override_memory_env)).in_bytes
-            if override_memory_env
-            else None
+        await self.info_sender.send(
+            await _psutil_memory_sample(
+                override_memory=(
+                    Memory.from_mb(int(override_memory_env)).in_bytes
+                    if override_memory_env
+                    else None
+                )
+            )
         )
+
+    async def _monitor_memory_usage(self):
         if self.memory_poll_rate is None:
             return
         while True:
             try:
-                await self.info_sender.send(
-                    await _psutil_memory_sample(override_memory=override_memory)
-                )
+                await self._send_basic_memory_sample()
             except (ClosedResourceError, BrokenResourceError):
                 # Consumer gone (worker shutdown/replacement): a stop signal,
                 # not a gathering fault — must escape this per-iteration
@@ -1365,9 +1521,15 @@ class InfoGatherer:
         # — see mactop.py for the macmon crash mechanism it avoids.
         # Timeout: if mactop produces no output for this long, restart it
         # (10x the interval is generous; mactop writes every interval seconds).
-        read_timeout = max(self.mactop_interval * 10, 30)
+        read_timeout = max(self.mactop_interval * 10, _MACTOP_SILENCE_SECONDS)
+        consecutive_failures = 0
         while True:
             try:
+                # Placement ignores a node with no memory reading, and mactop is
+                # its only source here. Send a basic one before every start, so
+                # a mactop that is slow, crashes or cannot run on this macOS
+                # costs the GPU, temperature and power readings, not the node.
+                await self._send_basic_memory_sample()
                 async with await open_process(
                     [
                         mactop_path,
@@ -1384,39 +1546,48 @@ class InfoGatherer:
                         logger.critical("mactop closed stdout")
                         return
                     stream = BufferedByteReceiveStream(p.stdout)
-                    while True:
-                        # Only the read is timeout-guarded; parsing/sending are
-                        # not I/O against mactop.
-                        with fail_after(read_timeout):
-                            # 1 MiB/line: receive_until raises if the newline is
-                            # not found within max_bytes, which the outer handler
-                            # turns into a respawn — so the cap must clear the
-                            # largest plausible sample. mactop's optional arrays
-                            # (top-N processes, per-volume disk, Thunderbolt, net)
-                            # can push one JSON line well past tens of KiB; 1 MiB
-                            # is far above any real sample while still bounding a
-                            # pathological/never-terminating stream.
-                            data = await stream.receive_until(
-                                delimiter=b"\n", max_bytes=1024 * 1024
-                            )
-                        text = data.decode("utf-8", errors="replace").strip()
-                        # A blank or partial line (e.g. mactop startup/shutdown)
-                        # must not tear down the whole subprocess — skip it and
-                        # keep reading so telemetry doesn't flap.
-                        if not text:
-                            continue
-                        # A vm_stat snapshot taken alongside the mactop sample
-                        # corrects ram_available to the GPU-wireable figure —
-                        # mactop's own "available" counts reclaimable file
-                        # cache as used (see mactop.py). None on failure keeps
-                        # the raw mactop figure rather than dropping the sample.
-                        mach_categories = await _read_mach_memory_categories()
-                        try:
-                            metrics = MactopMetrics.from_raw_json(text, mach_categories)
-                        except ValidationError as e:
-                            logger.warning(f"Skipping unparseable mactop line: {e}")
-                            continue
-                        await self.info_sender.send(metrics)
+                    try:
+                        while True:
+                            # Only the read is timeout-guarded; parsing/sending are
+                            # not I/O against mactop.
+                            with fail_after(read_timeout):
+                                # 1 MiB/line: receive_until raises if the newline is
+                                # not found within max_bytes, which the outer handler
+                                # turns into a respawn — so the cap must clear the
+                                # largest plausible sample. mactop's optional arrays
+                                # (top-N processes, per-volume disk, Thunderbolt, net)
+                                # can push one JSON line well past tens of KiB; 1 MiB
+                                # is far above any real sample while still bounding a
+                                # pathological/never-terminating stream.
+                                data = await stream.receive_until(
+                                    delimiter=b"\n", max_bytes=1024 * 1024
+                                )
+                            text = data.decode("utf-8", errors="replace").strip()
+                            # A blank or partial line (e.g. mactop startup/shutdown)
+                            # must not tear down the whole subprocess — skip it and
+                            # keep reading so telemetry doesn't flap.
+                            if not text:
+                                continue
+                            # A vm_stat snapshot taken alongside the mactop sample
+                            # corrects ram_available to the GPU-wireable figure —
+                            # mactop's own "available" counts reclaimable file
+                            # cache as used (see mactop.py). None on failure keeps
+                            # the raw mactop figure rather than dropping the sample.
+                            mach_categories = await _read_mach_memory_categories()
+                            try:
+                                metrics = MactopMetrics.from_raw_json(text, mach_categories)
+                            except ValidationError as e:
+                                logger.warning(f"Skipping unparseable mactop line: {e}")
+                                await self._send_basic_memory_sample()
+                                continue
+                            await self.info_sender.send(metrics)
+                            consecutive_failures = 0
+                    finally:
+                        # Leaving the block waits for the process to exit, which
+                        # a stuck mactop never does; without this it would hang
+                        # here instead of being restarted.
+                        with contextlib.suppress(ProcessLookupError):
+                            p.kill()
             except TimeoutError:
                 logger.warning(
                     f"mactop produced no output for {read_timeout}s, restarting"
@@ -1432,4 +1603,13 @@ class InfoGatherer:
                 # CalledProcessError (no check=True semantics); mactop dying just
                 # closes stdout, surfacing here as EndOfStream. Respawn either way.
                 logger.warning(f"Error in mactop monitor: {e}")
-            await anyio.sleep(self.mactop_interval)
+            # Back off, because a mactop that can never run would otherwise be
+            # respawned (and logged) every second. Capped low so the basic
+            # memory reading above stays current.
+            await anyio.sleep(
+                min(
+                    self.mactop_interval * (1 << min(consecutive_failures, 10)),
+                    max(self.mactop_interval, _MACTOP_RESTART_CAP_SECONDS),
+                )
+            )
+            consecutive_failures += 1

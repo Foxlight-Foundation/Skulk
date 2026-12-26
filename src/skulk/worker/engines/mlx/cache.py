@@ -104,6 +104,9 @@ def _default_memory_threshold() -> float:
 _MEMORY_THRESHOLD = float(
     os.environ.get("SKULK_MEMORY_THRESHOLD", _default_memory_threshold())
 )
+_MAX_PREFIX_CACHE_ENTRIES = max(
+    1, int(os.environ.get("SKULK_PREFIX_CACHE_MAX_ENTRIES", "32"))
+)
 
 
 class CacheSnapshot:
@@ -686,8 +689,8 @@ class KVPrefixCache:
         *,
         matched_index: int | None = None,
         restore_pos: int = 0,
-    ):
-        """Add a new cache entry. Evicts LRU entries if memory is high."""
+    ) -> int:
+        """Add a new cache entry and return its retained slot index."""
         count = len(self.caches)
         self._evict_if_needed()
         # Eviction can shift the indices. Only reuse an unchanged slot.
@@ -702,8 +705,11 @@ class KVPrefixCache:
             and not self._snapshots[matched_index]
             and not self._media_regions[matched_index]
         ):
-            if self._reuse_history(matched_index, prompt_tokens, cache, restore_pos):
-                return
+            reused_index = self._reuse_history(
+                matched_index, prompt_tokens, cache, restore_pos
+            )
+            if reused_index is not None:
+                return reused_index
             stored = _share_prefix(self.caches[matched_index], cache, restore_pos)
         if stored is None:
             stored = _copy_for_prefix_cache(
@@ -716,7 +722,9 @@ class KVPrefixCache:
         self._media_regions.append(media_regions or [])
         self._access_counter += 1
         self._last_used.append(self._access_counter)
+        new_index = self._evict_entry_cap(protect_index=len(self.caches) - 1)
         logger.info(f"KV cache added: {len(prompt_tokens)} tokens")
+        return new_index if new_index is not None else len(self.caches) - 1
 
     def _reuse_history(
         self,
@@ -724,7 +732,7 @@ class KVPrefixCache:
         prompt_tokens: mx.array,
         cache: KVCacheType,
         restore_pos: int,
-    ) -> bool:
+    ) -> int | None:
         """Keep one snapshot when it can serve both local text histories."""
         parent = self.prompts[index]
         previous = self.caches[index]
@@ -743,14 +751,16 @@ class KVPrefixCache:
                 )
             )
         ):
-            return False
+            return None
 
         # Lookup already refreshed the entry's recency. Replaying an earlier
         # turn (or retrying this one) need not allocate another copy.
         if len(prompt_tokens) <= len(parent) and cache_length(cache) <= restore_pos:
-            return all(
-                _entry_length(layer) >= restore_pos for layer in previous
-            ) and bool(mx.array_equal(prompt_tokens, parent[: len(prompt_tokens)]))
+            if all(_entry_length(layer) >= restore_pos for layer in previous) and bool(
+                mx.array_equal(prompt_tokens, parent[: len(prompt_tokens)])
+            ):
+                return index
+            return None
 
         # Replace only a fully preserved history. A match on the computed
         # positions alone would overlook edits to tokens reserved for decode.
@@ -761,9 +771,10 @@ class KVPrefixCache:
             or any(_entry_length(layer) < computed for layer in cache)
             or not mx.array_equal(parent, prompt_tokens[: len(parent)])
         ):
-            return False
-        self.update_kv_cache(index, prompt_tokens, cache, None, restore_pos=restore_pos)
-        return True
+            return None
+        return self.update_kv_cache(
+            index, prompt_tokens, cache, None, restore_pos=restore_pos
+        )
 
     def update_kv_cache(
         self,
@@ -773,8 +784,8 @@ class KVPrefixCache:
         snapshots: list[CacheSnapshot] | None,
         restore_pos: int,
         media_regions: list["MediaRegion"] | None = None,
-    ):
-        """Update an existing cache entry in-place."""
+    ) -> int:
+        """Update an existing cache entry in-place and return its post-eviction index."""
         old_snapshots = self._snapshots[index]
         merged: list[CacheSnapshot] = []
         if old_snapshots:
@@ -803,7 +814,10 @@ class KVPrefixCache:
         # eviction on update so we never introduce an extra distributed
         # all_gather collective that would deadlock mixed-version peers.
         if self._group is None:
-            self._evict_if_needed(protect_index=index)
+            shifted = self._evict_if_needed(protect_index=index)
+            if shifted is not None:
+                return shifted
+        return index
 
     def _get_snapshot(
         self, entry_index: int, target_token_count: int
@@ -984,12 +998,44 @@ class KVPrefixCache:
 
         return match_length
 
-    def _evict_if_needed(self, *, protect_index: int | None = None) -> None:
-        """Evict least recently used entries while memory usage is high."""
+    def _evict_entry_cap(self, *, protect_index: int | None = None) -> int | None:
+        """Enforce the single-node entry cap while preserving ``protect_index``.
+
+        Skipped for distributed groups so differing node-local environment
+        settings cannot diverge cache counts across ranks and hang collectives.
+        """
+        protected = protect_index
+        if self._group is not None:
+            return protected
+        min_remaining = 1 if protected is not None else 0
+        while len(self.caches) > max(min_remaining, _MAX_PREFIX_CACHE_ENTRIES):
+            lru_index = min(
+                (i for i in range(len(self._last_used)) if i != protected),
+                key=lambda i: self._last_used[i],
+            )
+            evicted_tokens = len(self.prompts[lru_index])
+            self.prompts.pop(lru_index)
+            self.caches.pop(lru_index)
+            self._snapshots.pop(lru_index)
+            self._media_regions.pop(lru_index)
+            self._last_used.pop(lru_index)
+            if protected is not None and lru_index < protected:
+                protected -= 1
+            mx.clear_cache()
+            logger.info(
+                f"KV cache evicted LRU entry ({evicted_tokens} tokens) due to entry cap ({_MAX_PREFIX_CACHE_ENTRIES})"
+            )
+        return protected
+
+    def _evict_if_needed(self, *, protect_index: int | None = None) -> int | None:
+        """Evict least recently used entries while over entry cap or memory threshold."""
         protected = protect_index
         min_remaining = 1 if protected is not None else 0
         if len(self.caches) <= min_remaining:
-            return
+            return protected
+
+        if self._group is None:
+            protected = self._evict_entry_cap(protect_index=protected)
 
         # Evict LRU entries until below threshold
         while (
@@ -1014,6 +1060,7 @@ class KVPrefixCache:
             logger.info(
                 f"KV cache evicted LRU entry ({evicted_tokens} tokens) due to memory usage"
             )
+        return protected
 
     def get_memory_used_percentage(self) -> float:
         local_pressure: float = get_memory_used_percentage()

@@ -244,9 +244,7 @@ def _install_canary_compatibility() -> None:
             scale=self.scale,
             mask=attention_mask,
         )
-        output = output.transpose(0, 2, 1, 3).reshape(
-            batch_size, target_length, -1
-        )
+        output = output.transpose(0, 2, 1, 3).reshape(batch_size, target_length, -1)
         return self.out_proj(output), (key, value)
 
     MultiHeadCrossAttention.__call__ = _compatible_cross_attention
@@ -362,11 +360,40 @@ def _bundled_ffmpeg_executable() -> Path:
     return executable
 
 
+_cached_ffmpeg_key: tuple[str, str] | None = None
+_cached_ffmpeg_executable: Path | None = None
+_cached_bundled_ref_audio: dict[tuple[str, int], Any] = {}
+
+
+def _load_bundled_tts_reference_audio(audio_path: str, sample_rate: int) -> Any:
+    """Cache decoded bundled reference voice waveforms across TTS requests."""
+    key = (audio_path, sample_rate)
+    cached = _cached_bundled_ref_audio.get(key)
+    if cached is not None:
+        return cached
+    waveform = _load_tts_reference_audio(audio_path, sample_rate)
+    if len(_cached_bundled_ref_audio) >= 8:
+        _cached_bundled_ref_audio.pop(next(iter(_cached_bundled_ref_audio)))
+    _cached_bundled_ref_audio[key] = waveform
+    return waveform
+
+
 def _ensure_ffmpeg_available() -> Path:
     """Expose a bundled encoder to ``mlx_audio`` when none is on ``PATH``."""
+    global _cached_ffmpeg_key, _cached_ffmpeg_executable  # noqa: PLW0603
+    cache_key = (os.environ.get("PATH", ""), os.fspath(SKULK_CACHE_HOME))
+    if (
+        _cached_ffmpeg_key == cache_key
+        and _cached_ffmpeg_executable is not None
+        and _cached_ffmpeg_executable.is_file()
+        and os.access(_cached_ffmpeg_executable, os.X_OK)
+    ):
+        return _cached_ffmpeg_executable
     system_executable = shutil.which("ffmpeg")
     if system_executable is not None:
-        return Path(system_executable)
+        _cached_ffmpeg_key = cache_key
+        _cached_ffmpeg_executable = Path(system_executable)
+        return _cached_ffmpeg_executable
 
     bundled_executable = _bundled_ffmpeg_executable()
     shim_directory = SKULK_CACHE_HOME / "bin"
@@ -393,7 +420,9 @@ def _ensure_ffmpeg_available() -> Path:
             "Skulk prepared its bundled FFmpeg encoder but mlx-audio cannot "
             "discover it on PATH"
         )
-    return Path(resolved_executable)
+    _cached_ffmpeg_key = (os.environ.get("PATH", ""), os.fspath(SKULK_CACHE_HOME))
+    _cached_ffmpeg_executable = Path(resolved_executable)
+    return _cached_ffmpeg_executable
 
 
 # Formats mlx-audio decodes itself (through miniaudio). Every other upload, the
@@ -771,6 +800,12 @@ class Runner(SpeechRunnerShell):
         audio_config = self.shard_metadata.model_card.audio
         audio_kind = audio_config.kind if audio_config is not None else None
         self.model = _load_speech_model(local_path, audio_kind)
+        try:
+            from skulk.worker.engines.mlx.utils_mlx import limit_mlx_buffer_cache
+
+            limit_mlx_buffer_cache()
+        except Exception:  # noqa: BLE001 - best-effort Metal cache cap on speech runners
+            pass
         if self.shard_metadata.model_card.family == "canary":
             _install_canary_compatibility()
         self.current_status = RunnerReady()
@@ -833,7 +868,9 @@ class Runner(SpeechRunnerShell):
                 try:
                     os.unlink(tmp_path)
                 except OSError:
-                    logger.warning(f"Failed to remove temporary speech upload {tmp_path}")
+                    logger.warning(
+                        f"Failed to remove temporary speech upload {tmp_path}"
+                    )
 
     def _stream_stt(self, task: AudioTranscription) -> None:
         """Emit true model-provided deltas for one uploaded audio request."""
@@ -888,7 +925,9 @@ class Runner(SpeechRunnerShell):
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
 
-    def _iter_tts_results(self, task: SpeechSynthesis, *, stream: bool) -> Iterable[Any]:
+    def _iter_tts_results(
+        self, task: SpeechSynthesis, *, stream: bool
+    ) -> Iterable[Any]:
         """Call the TTS model and normalize its result into an iterable."""
         assert self.model is not None
         params = task.task_params
@@ -911,23 +950,19 @@ class Runner(SpeechRunnerShell):
                     reference_file.write(params.reference_audio_data)
                     reference_path = reference_file.name
             generate = self.model.generate
-            reference_source = (
-                reference_path
-                or params.reference_audio
-                or (
-                    str(bundled_profile.audio_path)
-                    if bundled_profile is not None
-                    else None
+            sample_rate = int(getattr(self.model, "sample_rate", 24000))
+            if reference_path is not None:
+                reference_audio = _load_tts_reference_audio(reference_path, sample_rate)
+            elif params.reference_audio is not None:
+                reference_audio = _load_tts_reference_audio(
+                    params.reference_audio, sample_rate
                 )
-            )
-            reference_audio = (
-                _load_tts_reference_audio(
-                    reference_source,
-                    int(getattr(self.model, "sample_rate", 24000)),
+            elif bundled_profile is not None:
+                reference_audio = _load_bundled_tts_reference_audio(
+                    str(bundled_profile.audio_path), sample_rate
                 )
-                if reference_source is not None
-                else None
-            )
+            else:
+                reference_audio = None
             reference_text = (
                 bundled_profile.transcript
                 if bundled_profile is not None
@@ -937,9 +972,7 @@ class Runner(SpeechRunnerShell):
                 "voice": (
                     None
                     if bundled_profile is not None
-                    else _resolve_staged_voice_path(
-                        self.local_model_path, params.voice
-                    )
+                    else _resolve_staged_voice_path(self.local_model_path, params.voice)
                 ),
                 "speed": params.speed,
                 "instruct": params.instruct,
@@ -965,10 +998,9 @@ class Runner(SpeechRunnerShell):
 
             _seed_tts_sampling(params.seed)
             generated = generate(params.input_text, **filtered_kwargs)
-            if (
-                isinstance(generated, (str, bytes, dict, tuple, np.ndarray))
-                or not isinstance(generated, Iterable)
-            ):
+            if isinstance(
+                generated, (str, bytes, dict, tuple, np.ndarray)
+            ) or not isinstance(generated, Iterable):
                 generated = (generated,)
             yield from generated
         finally:
@@ -1005,9 +1037,7 @@ class Runner(SpeechRunnerShell):
         if not audio_chunks or sample_rate is None:
             raise ValueError("No audio generated")
         audio = (
-            audio_chunks[0]
-            if len(audio_chunks) == 1
-            else np.concatenate(audio_chunks)
+            audio_chunks[0] if len(audio_chunks) == 1 else np.concatenate(audio_chunks)
         )
         return _encode_audio(audio, sample_rate, params.response_format), sample_rate
 

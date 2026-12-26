@@ -80,6 +80,43 @@ class CapabilityError(BaseModel):
     message: str
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+class ScopedCallerContext(BaseModel):
+    """Optional end-user/tenant context forwarded by an App Node on a capability call.
+
+    Scoped under the transport-authenticated ``caller_node`` (and ``app_id``) so
+    multi-user client-server apps on the fabric can isolate end-user state in
+    shared capabilities (such as memory) without spoofing another app's users.
+
+    Attributes:
+        app_id: Logical identifier of the calling application (e.g. ``studio.notes``).
+        subject_id: Opaque end-user subject identifier within the app.
+        tenant_id: Optional organization/workspace tenant identifier.
+        session_id: Optional session/conversation identifier.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    app_id: str | None = Field(default=None, min_length=1, max_length=128)
+    subject_id: str | None = Field(default=None, min_length=1, max_length=128)
+    tenant_id: str | None = Field(default=None, min_length=1, max_length=128)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _require_any_identifier(self) -> "ScopedCallerContext":
+        if (
+            self.app_id is None
+            and self.subject_id is None
+            and self.tenant_id is None
+            and self.session_id is None
+        ):
+            raise ValueError("caller_context must set at least one identifier")
+        return self
+
+
 class CapabilityCall(BaseModel):
     """One capability invocation, addressed to a provider node.
 
@@ -111,6 +148,14 @@ class CapabilityCall(BaseModel):
         le=MAX_CALL_TIMEOUT_SECONDS,
     )
     payload: dict[str, object]
+    caller_context: ScopedCallerContext | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description=(
+            "Optional end-user/tenant context supplied by an App Node, scoped "
+            "under caller_node so shared capabilities isolate multi-user state."
+        ),
+    )
 
 
 class CapabilityResult(BaseModel):

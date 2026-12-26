@@ -173,3 +173,43 @@ describe('StoreRegistryTable failed downloads', () => {
     expect(container?.textContent).toContain('Download failed');
   });
 });
+
+it('groups installed and Sovereign models under one header and keeps Store actions separate', async () => {
+  const onUse = vi.fn();
+  const onLaunch = vi.fn();
+  const copy = {
+    model_id: 'example/saved', quantization: 'FP8', size_bytes: 1024,
+    review_id: 'a'.repeat(64), revision: 'b'.repeat(40),
+  };
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(
+      <ThemeProvider theme={darkTheme}>
+        <StoreRegistryTable
+          entries={[{ model_id: 'example/installed', total_bytes: 120, files: ['weights'], downloaded_at: new Date().toISOString() }]}
+          sovereign={{ entries: [copy,
+            { ...copy, model_id: 'example/Qwen4', review_id: 'c'.repeat(64), backend_issue: 'no_compatible_worker' },
+          ], pending: '', unavailable: true, onUse }}
+          onLaunch={onLaunch} onRefresh={vi.fn()} onDelete={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+  });
+  expect([...container.querySelectorAll('h3')].map(h => h.textContent)).toEqual(['In Model Store', 'From Sovereign']);
+  const section = container.querySelector('section[aria-label="From Sovereign"]')!;
+  expect(section.textContent).toContain('Some saved copies can’t be listed here');
+  expect(section.textContent).not.toContain('Check your Library drive');
+  const blocked = section.querySelector<HTMLButtonElement>('button[aria-describedby^="sovereign-reason-"]')!;
+  expect(blocked.disabled).toBe(true);
+  expect(document.getElementById(blocked.getAttribute('aria-describedby')!)?.textContent).toContain('No connected computer');
+  blocked.click();
+  expect(onUse).not.toHaveBeenCalled();
+  expect(section.textContent).toContain('example/saved');
+  expect(section.textContent).not.toContain('example/installed');
+  expect(section.querySelector('[title="Delete model"]')).toBeNull();
+  await act(async () => section.querySelector('button')?.click());
+  expect(onUse).toHaveBeenCalledWith(copy);
+  expect(onLaunch).not.toHaveBeenCalled();
+});

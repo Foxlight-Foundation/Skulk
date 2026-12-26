@@ -194,6 +194,17 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `PUT /config`
 - `GET /store/health`
 - `GET /store/registry`
+- `GET /store/sovereign` lists eligible copies in the cluster’s managed Sovereign Library that the store does not hold. Each row includes its repository, file count when known and a nullable `backend_issue`. Keep rows with `no_compatible_worker` or `needs_vllm_gpu` visible and disable Play until a matching worker connects. Open any cluster node’s dashboard directly. Each node checks the operator and browser origin. Only a local operator can also see that installation’s connected standalone Library. Reading verifies signed metadata and never stages model files. Standalone copies require a separate Library grant for this installation and cluster. A signed text copy can include a pinned MTP sidecar, assistant or draft. An incomplete set or a conflicting store entry keeps the copy off the list. A copy of a catalog model stays listed after the registry proof saved with it expires. Its signatures and hashes must still verify, and the catalog must still sign that exact card.
+- `POST /store/sovereign/review` checks the managed Library receipt identified by `copy_id` and `manifest_id`. The node sends the receipt to the same Library host as Find. Returns the exact model, a short-lived `review_id`, `already_ready` and whether owner approval is required. No placement or download occurs. HTTP 409 indicates the Library, copy or a compatible worker is unavailable.
+- `POST /store/sovereign/status` takes the `review_id` of a start submitted on this connection. A direct operator can check for `starting`, `ready` or `failed` without repeating the start. HTTP 409 with `start_unconfirmed` means the host has no record of the operation yet.
+- `POST /store/sovereign/place` takes a recent `review_id` from the inventory or managed review. HTTP 503 with `library_host_unreachable` means the Library computer is unavailable. Check the original review’s status after reconnecting. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access and card identity. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. The worker may need enough local space for a full working copy. It stages the model outside Model Store and verifies the files against the approved card. If the selected Library copy becomes unavailable before transfer and no verified working copy exists, the start fails. Reconnect the Library and try again. This request never triggers a replacement download from Model Store or the Hub. If a host is still reporting its available resources at startup, Skulk waits up to 60 seconds for those readings before sending the placement command. It checks that access still holds while waiting and again before sending. The response does not wait for files: a start reports `starting` until its runner is ready, however long the transfer takes. A starting receipt still requires runner readiness.
+- `GET /store/sovereign/host` says where the cluster’s Sovereign Library lives. `state` is `unconfigured`, `ready`, `unreachable` or `conflict`. `computers` lists every connected computer with an API, whether it can hold the Library and, if not, the reason: `unsupported_system`, `offline` or `update_required`. `other_libraries` names computers that hold an earlier Library; their files are kept. Any node answers. Reading changes nothing.
+- `GET /store/sovereign/host/drives?install_id=...` lists one connected computer’s internal, external and network drives by name with free space. `reason` explains a drive that cannot hold the Library: `read_only`, `no_permission`, `unsupported_format`, or `not_private` when the drive gives other accounts access to every folder on it, as Linux usually mounts exFAT and NTFS. Paths are never returned.
+- `POST /store/sovereign/host/review` takes `install_id` with a `drive_id` from that list, or a `path` picked in the folder window of the same computer. It returns the computer, drive, folder name, free space and a `review_id` that expires. It creates nothing.
+- `POST /store/sovereign/host/create` takes the `install_id`, `review_id` and `expected_revision` from the current view. It creates the reviewed folder and makes that computer the cluster’s Library. On the computer that already holds the Library it adds the drive for new copies and keeps existing ones. Leaving a Library on another computer needs `replace: true`: the new one starts empty and the old files stay. Source choices made in Find before the Library existed carry over. HTTP 409 codes: `library_host_changed` (someone chose since; read the view again), `library_already_configured`, `library_host_conflict`, `library_host_unsupported`, `library_drive_unavailable`, `library_drive_unsupported`, `storage_review_changed`, `storage_review_expired` and `storage_private_folder_required` (the drive cannot keep a folder private to the account running Skulk, usually a network share that Linux mounted without that account as its owner). HTTP 503 with `library_host_unreachable` means the picked computer did not answer.
+- `GET /store/internal/library-store` is an internal fleet endpoint. The Model Store’s computer describes its installed models to a Library on another computer.
+- `GET /store/internal/library-evidence?model_id=` is an internal fleet endpoint. The Model Store’s computer returns the original signed evidence kept beside a restored model, so that saving it again keeps its original card and proof. Any other model returns none.
+- `POST /store/internal/library-restores` is an internal fleet endpoint, accepted only from the Library’s computer. The Model Store’s computer fetches, verifies and publishes a prepared model, and streams one JSON progress object per line. Closing the request before publication stops the restore and removes its files.
 - `GET /store/downloads`
 - `POST /store/models/{model_id}/download`
 - `DELETE /store/models/{model_id}/download`
@@ -997,9 +1008,13 @@ memory:
   the rejection is computed on the serving node, so this arrives in the body:
   as the first SSE `data:` event for streaming requests, and as the response
   body for non-streaming ones.
-- When `max_tokens` is omitted, the server default output budget is clamped to
-  the remaining window, so generation ends with `finish_reason: "length"`
-  instead of overrunning the context.
+- When `max_tokens` is omitted, generation may use the whole remaining
+  context window (unless an operator sets a node ceiling with
+  `SKULK_MAX_OUTPUT_TOKENS` / `SKULK_MAX_TOKENS`), and ends with
+  `finish_reason: "length"` if it reaches that bound instead of overrunning the
+  context. On the served llama.cpp engine a streamed reply can also end with
+  `"length"` earlier when concurrent requests have filled the shared KV pool,
+  so one reply stops instead of every in-flight request failing.
 
 ### OpenAI Python SDK Example
 
@@ -1114,7 +1129,7 @@ completion.
 | `top_p` | number | Nucleus sampling. |
 | `top_k` | integer | Top-k sampling. |
 | `min_p` | number | Minimum-probability threshold. |
-| `max_tokens` | integer | Max generated tokens. When omitted, Skulk uses the shared default of 4096 generated tokens (`DEFAULT_MAX_OUTPUT_TOKENS`); operators can override it with `SKULK_MAX_OUTPUT_TOKENS` (or the legacy `SKULK_MAX_TOKENS`). The served llama.cpp engine uses this finite bound with its exact rendered input-token count to reserve shared KV capacity before generation; waiters enter that pool FIFO. |
+| `max_tokens` | integer | Max generated tokens. When omitted, generation may use the instance's whole remaining context window (matching vLLM, Ollama and upstream `llama-server`); operators can set a node-level ceiling with `SKULK_MAX_OUTPUT_TOKENS` (or the legacy `SKULK_MAX_TOKENS`). On the served llama.cpp engine an explicit `max_tokens` reserves the exact rendered input plus `max_tokens` in the shared KV pool. A request without `max_tokens` and without tools, streamed by the client or not (the runner always streams from llama-server), reserves its input plus 4096 tokens and grows that reservation in 4096-token steps as it generates; running replies are served before new requests are admitted, and a reply the pool has no room to grow ends with `finish_reason: "length"`. A request with tools and without `max_tokens` reserves its whole possible output, whether or not the client streams it, because ending it early would cut a tool call in half. Waiters enter FIFO. |
 | `stop` | string or array | Stop sequences. |
 | `seed` | integer | Reproducibility helper. |
 | `frequency_penalty` | number | Frequency penalty. |
@@ -1783,7 +1798,8 @@ serialization formats.
 
 The requested image model must already exist in the authorized catalog and be
 placed. Unknown and unplaced aliases return **404**; inference never discovers
-or persists Hub metadata as a side effect.
+or persists Hub metadata as a side effect. A model that does not make images, or
+does not edit them on `/v1/images/edits`, returns **400**.
 
 ```bash
 curl -X POST http://localhost:52415/v1/images/generations \
@@ -3335,7 +3351,15 @@ successful response waits for the exact add command to be ordered, persisted,
 and visible in the responding API's catalog, so an immediate download or
 placement cannot race catalog convergence. Historical executable custom cards
 that lack an immutable source revision fail closed after upgrade; re-adding the
-model resolves and persists a pinned revision. A generated GGUF card is
+model resolves and persists a pinned revision.
+
+Use the response's `id`, `artifact_file` and `source_revision` to download the
+selection. For example, a repository with multiple quantizations can return
+`org/model@q8-0` as the ID and the first shard as the entry file. The response
+identifies the newly added card even when an older copy is installed.
+Missing required files or an ambiguous selection produce HTTP 400.
+
+A generated GGUF text card with both engine families available and no explicit order is
 compatible with both llama.cpp engines and prefers
 the served `llama_server` tags, so on a node running llama-server it gets
 that engine's concurrency slots and is eligible for multi-node pooling via
@@ -4583,6 +4607,24 @@ Runs one immediate retry. This mutation accepts only a loopback socket peer,
 rejects proxy forwarding headers, and requires a loopback browser origin when
 an `Origin` header is present.
 
+### Offer a Sovereign Library copy to a node (internal)
+
+**POST** `/store/internal/library-exports`
+
+Fleet-internal. A node about to run an approved model that Model Store does not
+hold asks each peer for it. The body is `{"artifact_model_id", "placement_id",
+"target_node_id"}`: the alias of the model or one of its companions, the identity
+of the approved card, and the asking node. The caller's address must belong to
+`target_node_id`, or the answer is `403`. A node whose connected Library has that
+exact approved copy returns `{"capability_token", "offer"}`, where `offer` lists
+the files with their sizes and SHA-256 digests. Files are then read through
+`GET /store/internal/exports/{capability_token}/{relative_path}`, which also
+rechecks the owner's permission on each read and every few seconds while a file
+is being sent. Returns `404` when there is no such
+copy and `409` when its files cannot be read; the asking node then fails the start
+instead of downloading the model. In `GET /store/storage`, such a staged copy has
+`fromLibrary: true`, and reconciliation leaves it out of Model Store.
+
 ### Internal cache export
 
 **POST** `/store/internal/exports`
@@ -4667,6 +4709,11 @@ disk fleet-wide instead of leaving worker copies until they age out under
 staging pressure. Returns `404` if the model is not registered in the store. (To
 clear staged copies without deleting the store copy, use
 `POST /store/purge-staging`.)
+
+The store also deletes companions (prediction heads, draft or assistant models,
+split vision weights, image and video components) that no other stored or
+downloading model declares. If any such model has no card to check, every
+companion is kept. Each deleted companion alias is tombstoned like the base.
 
 Before deleting bytes, the store durably tombstones the alias against automatic
 reconciliation. A stale node cache that missed eviction remains visible in
@@ -6303,7 +6350,8 @@ POST /v1/capabilities/call
 Dispatch one unary capability call to this node's provider extensions. The
 body is the typed call envelope: `call_id`, `capability_id`, exact `version`,
 the `descriptor_revision` pinned at discovery, `caller_node`, `target_node`,
-`timeout_seconds`, and the opaque `payload`. The payload is validated against
+`timeout_seconds`, the opaque `payload`, and an optional `caller_context`
+object. The payload is validated against
 the descriptor's input schema before the provider runs, the result against
 its output schema after, and payloads are capped at 1 MiB in each direction.
 A syntactically valid envelope always gets HTTP 200 with a typed result
@@ -6315,7 +6363,30 @@ transport status. A body that does not parse as the envelope at all
 (malformed JSON, missing fields, out-of-range values) gets the standard 422,
 since there is no call id to correlate a typed result to. Extensions
 normally use this through their context's `call_capability` rather than
-calling the endpoint directly.
+calling the endpoint directly; when both peers run Zenoh and advertise
+`host:provider_rpc_zenoh_v1` in `NodeResources.hardware_classes`, peer
+discovery, calls, stream opening, and stream cancellation ride unicast
+`PROVIDER_RPC` (`provider_rpc/<target_node>`) directly without HTTP.
+
+Optional `caller_context` (`ScopedCallerContext`) lets multi-user App Nodes
+forward end-user or tenant scope alongside a call or stream open:
+
+| Field | Type | Constraints |
+|-------|------|-------------|
+| `app_id` | string \| null | Optional; 1–128 characters when set |
+| `subject_id` | string \| null | Optional; 1–128 characters when set |
+| `tenant_id` | string \| null | Optional; 1–128 characters when set |
+| `session_id` | string \| null | Optional; 1–128 characters when set |
+
+When `caller_context` is supplied, unknown fields are rejected (`extra="forbid"`)
+and at least one of the four identifiers must be set. When `caller_context` is
+omitted or `null`, the key is omitted from the serialized JSON envelope so
+peers without multi-user context stay wire-compatible. `caller_context` is
+caller-supplied metadata inside the cluster mutual-TLS trust boundary:
+providers serving multi-user state must namespace it under `(caller_node,
+caller_context.app_id, caller_context.tenant_id, caller_context.subject_id)`
+rather than treating `subject_id` as globally authoritative across nodes or
+apps.
 
 ### Open a streaming capability on this node
 
@@ -6326,7 +6397,8 @@ POST /v1/capabilities/stream
 This is the control-sized node-to-node opening verb for a provider descriptor
 whose `io_mode` is `server_streaming`, `client_streaming`, or `bidirectional`.
 The request body is the same pinned
-`CapabilityCall` envelope used by unary calls. Skulk checks target identity,
+`CapabilityCall` envelope used by unary calls (including optional
+`caller_context` with the same validation, omission, and scoping rules). Skulk checks target identity,
 handler/version/revision, the 1 MiB request limit, the descriptor's input
 schema, the per-node stream concurrency bound, and the single deadline budget.
 Providers may then perform dynamic admission, such as checking that a requested
@@ -6801,22 +6873,38 @@ records are evidence and do not limit compatible untested hardware. See
 
 ## Model preservation jobs
 
-These operator controls run on the configured **model-store-owning host**. The
-same direct loopback/trusted-fabric or authenticated operator-gateway policy
-protects private reads and mutations. A node without the owner forwards these
-requests to the store host: it applies the same operator check to its caller,
-then sends the request directly over the cluster fabric (no browser Origin,
-cookie or credential is passed on) and streams the reply back, so Model
-Preservation works from any node. The store host is the node whose own
-telemetry reports owning the canonical store. When no other node reports that,
-the request is answered locally with `503 configure_model_store_on_this_host`;
-when the store host does not answer, `503 model_store_host_unreachable`. A
-changed store binding requires a restart. No preservation controls are exposed on the unauthenticated store file
+These operator controls run on the computer that holds the cluster's Sovereign
+Library. The operator chooses it with `/store/sovereign/host`; it need not host
+the Model Store. The same direct loopback/trusted-fabric or authenticated
+operator-gateway policy protects private reads and mutations. Every other node
+applies that check to its caller, then forwards the request over the cluster
+fabric without a browser Origin, cookie or credential, and streams the reply
+back, so Model Preservation works from any node. Refusals name the problem:
+`409 library_not_configured`, `409 library_host_conflict` when two computers
+claim the Library, and `503 library_host_unreachable` when its computer does not
+answer.
+
+Before a Library exists, `GET /preservation/library` returns an empty page with
+`library_state: "unconfigured"`, and `POST /preservation/find` can search and
+record source choices on the node being used. A `plan` answers
+`409 library_not_configured`. After the Library is created, send the same `plan`
+again.
+
+When the Model Store is on another computer, saving copies the installed model
+to the Library's own drive first and restoring sends the verified files back.
+Both need free space for the model while they run. `model_store` on the page is
+`connected`, `unreachable` or `not_configured`; an empty `models` list means that
+nothing is installed only when it is `connected`. Failed jobs carry the reason in
+`error_code`, for example `insufficient_space`, `model_store_unreachable` or
+`model_store_refused_restore`.
+
+No preservation controls are exposed on the unauthenticated store file
 listener. Responses contain enrolled handles and public fingerprints, not host
 paths or signing keys.
 
 | Method | Path | Parameters and behavior |
 | --- | --- | --- |
+| POST | `/preservation/find` | Available when the Library advertises `sovereign_find` as `sovereign.find.v1`. Send that `schema_version`, the discovery `owner_id`, an `action` and its `input` object. `find-page` reads local status. When `source_choice_pending` is true, `browse-sources` accepts `{"choice":"all"}` once after disclosure or `{"choice":"custom"}` for individual choices. The first option enables searches, public peer downloads and both peer directories for the store host. The operator can change `openface-tracker` and `pirate-face-tracker` independently with a boolean `enabled` field if `openface_tracker` and `pirate_face_tracker` are available. Disabling a provider’s peer downloads clears its tracker choice. Trackers see the host address, requested torrent and transfer counts. These settings never enable sharing. Search and review use Sovereign’s source preferences. For a private download, send `plan` with `kind: "receive"` and the selected source identifiers, or send `resume_job_id` to review a retry. The plan returns the selected Sovereign Library’s opaque `location_id`. Match it to the label in `GET /preservation/library`. The free-space check, temporary files and finished copy use that location on the host, including for forwarded requests. Earlier copies and the cluster Model Store stay where they are. If an older host omits the ID and an external folder is selected, update that host before saving. Send `start` with the same owner, `plan_id`, `operation_id`, confirmation and any required acknowledgments within ten minutes. If the destination changed, HTTP 409 with `storage_review_changed` means the client must request a fresh plan. A missing folder blocks saving. Reconnect it or select another location and review again. No job starts during review. Reuse the operation ID for retries. `cancel` stops a job. No standalone app, folder access, credentials or sharing approval required. |
 | GET | `/preservation/library` | Optional `offset` (default 0); up to 4 installed selections, copies and jobs (bounded for SDK wire encoding), up to 16 enrolled private destinations with availability/free space, durable `default_location_id` and `next_offset`. Installed selections may include `details` derived from public card semantics, attributed registry capability claims and the installed selected file paths; these display-only claims are not inserted into an owner-asserted public card. `copy_details` maps exact copy handles on this page to authenticated archive excerpts. Each optional description is bounded to 1,536 JSON bytes and remains a descriptive claim, separate from signed cards, byte verification, registry trust and execution permission. Missing, oversized, older-format or disconnected metadata leaves recovery available. Reads never start/replay jobs or sharing. |
 | POST | `/preservation/setup/device` | Explicitly enroll **Use this device** private storage and its protected capture identity. No arbitrary path/key input. Repeating setup retains the identity; unavailable enrolled storage is not recreated. |
 | POST | `/preservation/setup/folder/review` | Trusted-operator-only `path` (absolute Core-host folder, up to 4096 characters) and `label` (1–80 characters). Review an empty owner-only folder or one missing leaf below an existing mounted parent. Returns a ten-minute `review_id`, label, `creates_folder`, observed `free_bytes` and expiry; no archive/key writes. |

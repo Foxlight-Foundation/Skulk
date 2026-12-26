@@ -29,10 +29,12 @@ from foxlight_model_preservation.openface_sharing import (
 from foxlight_model_preservation.openface_sharing_models import OpenFaceShare
 from foxlight_model_preservation.operations import OperationControl
 from foxlight_model_preservation.signing import digest
+from foxlight_model_preservation.storage import writer_lock
 from foxlight_model_preservation.torrent_binding import torrent_engine
 
 from skulk.api.main import API
 from skulk.api.preservation import create_preservation_router
+from skulk.store import mirror_openface
 from skulk.store.mirror_contracts import MirrorRequest
 from skulk.store.mirror_openface import (
     OpenFaceObservation,
@@ -289,6 +291,73 @@ async def test_openface_operator_required_before_owner_access() -> None:
             ROUTE, json={**ENVELOPE, "action": "stop-all", "input": {}}
         )
         assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_offers", [False, True])
+async def test_stop_retries_a_busy_ledger_without_widening_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_offers: bool
+) -> None:
+    host = empty_host(tmp_path)
+    try:
+        ledger, first, second = await retained_offers(
+            host, tmp_path, archive_torrent=False
+        )
+        before = ledger.read()
+        original = mirror_openface.revoke
+        attempts = 0
+
+        def contend(target: MirrorLedger, binding: str | None) -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                with ledger.root() as root, writer_lock(root):
+                    return original(target, binding)
+            return original(target, binding)
+
+        monkeypatch.setattr(mirror_openface, "revoke", contend)
+        stop = OpenFaceRequest.model_validate(
+            {
+                **ENVELOPE,
+                "action": "stop-all" if all_offers else "stop",
+                "input": {} if all_offers else {"binding_id": first},
+            }
+        )
+        reply = await host.mirrors.openface(stop)
+        assert attempts == 2
+        assert reply.result["withdrawn"] is True
+        after = ledger.read()
+        assert not after.openface[first].enabled
+        if all_offers:
+            assert not after.openface[second].enabled
+        else:
+            assert after.openface[second] == before.openface[second]
+        assert after.models == before.models
+        assert after.native_policy == before.native_policy
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_reports_incomplete_when_the_writer_stays_busy(
+    tmp_path: Path,
+) -> None:
+    host = empty_host(tmp_path)
+    try:
+        ledger, _, _ = await retained_offers(host, tmp_path, archive_torrent=False)
+        before = ledger.read()
+        stop = OpenFaceRequest.model_validate(
+            {**ENVELOPE, "action": "stop-all", "input": {}}
+        )
+        with (
+            ledger.root() as root,
+            writer_lock(root),
+            pytest.raises(PreservationHostError, match="mirror_stop_incomplete"),
+        ):
+            await asyncio.wait_for(host.mirrors.openface(stop), timeout=10)
+        assert ledger.read() == before
+    finally:
+        await host.close()
 
 
 @pytest.mark.asyncio

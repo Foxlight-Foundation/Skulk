@@ -8,9 +8,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from foxlight_model_preservation import safefs
 from pydantic import BaseModel, ConfigDict, Field
 
 from skulk.store.installed_cards import verify_installed_card
+from skulk.utils.runtime_files import sync_directory
 
 if TYPE_CHECKING:
     from skulk.store.model_store import StoreModelEntry
@@ -40,20 +42,14 @@ def write_recovery_admission(
     receipt = RecoveryAdmission(
         manifest_id=manifest_id, members=members, deletions=deletions
     )
-    descriptor = os.open(
-        home / "recovery-admission.json",
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
+    descriptor = safefs.open_path(
+        home / "recovery-admission.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
     )
     with os.fdopen(descriptor, "w") as stream:
         _ = stream.write(receipt.model_dump_json())
         stream.flush()
         os.fsync(stream.fileno())
-    descriptor = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_directory(home)
 
 
 def committed_deletion_acknowledgements(
@@ -79,16 +75,13 @@ def committed_deletion_acknowledgements(
     for generation in generations:
         home = store / ".recoveries" / generation
         try:
-            descriptor = os.open(
-                home / "recovery-admission.json",
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            descriptor = safefs.open_path(
+                home / "recovery-admission.json", os.O_RDONLY | safefs.NONBLOCK
             )
             with os.fdopen(descriptor, "rb") as stream:
                 info = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077
+                if not stat.S_ISREG(info.st_mode) or not safefs.private(
+                    stream.fileno()
                 ):
                     continue
                 data = stream.read(1024 * 1024 + 1)

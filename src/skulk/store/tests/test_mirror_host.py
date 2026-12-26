@@ -1,4 +1,4 @@
-"""Actual store-server startup and standing intent, with no reads-based autoplay."""
+"""Actual Library startup and standing intent, with no reads-based autoplay."""
 
 from __future__ import annotations
 
@@ -24,14 +24,14 @@ from foxlight_model_preservation.mirror_state import MirrorLedger
 
 import skulk.main as skulk_main
 import skulk.store.mirror_host as mirror_host
-import skulk.store.model_store_server as store_server
 from skulk.main import Node
 from skulk.shared.types.common import NodeId
+from skulk.store.library_choice import LibraryChoice
+from skulk.store.library_host import LibraryHost
 from skulk.store.mirror_contracts import MirrorJob, MirrorPage, MirrorRequest
 from skulk.store.mirror_process import MirrorProcess
 from skulk.store.mirror_worker import MirrorWorkerEvent
 from skulk.store.model_store import ModelStore
-from skulk.store.model_store_server import ModelStoreServer
 from skulk.store.preservation_contracts import (
     PreservationPlanRequest,
     PreservationStart,
@@ -58,6 +58,14 @@ async def complete(host: PreservationHost, request: MirrorRequest) -> MirrorJob:
     return result
 
 
+def held_library(data: Path, store: ModelStore) -> LibraryHost:
+    """Open the Library service on the computer that already holds the Library."""
+    choice = LibraryChoice(data / "library-host.json", "this-computer")
+    if choice.memory.owned is None:
+        _ = choice.claim("This computer", 0)
+    return LibraryHost(data / "preservation", choice, lambda: store)
+
+
 async def listening(host: PreservationHost, identity: str) -> MirrorJob:
     """Observe only the current owned HTTP listener."""
     async with asyncio.timeout(30):
@@ -81,26 +89,25 @@ async def configured_page(host: PreservationHost) -> MirrorPage:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["finite", "resume"])
-async def test_store_startup_requires_approved_grant_and_prior_running_intent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["finite", "resume"]
+async def test_library_startup_requires_approved_grant_and_prior_running_intent(
+    tmp_path: Path, mode: Literal["finite", "resume"]
 ) -> None:
     data = tmp_path / "data"
     data.mkdir()
     models = tmp_path / "models"
     models.mkdir()
-    monkeypatch.setattr(store_server, "SKULK_DATA_HOME", data)
     store = ModelStore(models)
-    servers: list[ModelStoreServer] = []
+    servers: list[LibraryHost] = []
 
-    def server() -> ModelStoreServer:
-        instance = ModelStoreServer(store, host="127.0.0.1", port=0)
+    def server() -> LibraryHost:
+        instance = held_library(data, store)
         servers.append(instance)
         return instance
 
     try:
         first = server()
-        await first.start()
-        owner = await first.preservation_host()
+        await first.resume()
+        owner = await first.owner()
         assert not (await owner.mirrors.page()).configured
         await complete(
             owner,
@@ -129,8 +136,8 @@ async def test_store_startup_requires_approved_grant_and_prior_running_intent(
         await first.stop()
 
         second = server()
-        await second.start()  # A saved grant alone never starts sharing.
-        owner = await second.preservation_host()
+        await second.resume()  # A saved grant alone never starts sharing.
+        owner = await second.owner()
         current = await owner.mirrors.page()
         assert current.controller_job_id is None and current.restart_expires == expires
         original = await owner.mirrors.start(
@@ -149,14 +156,14 @@ async def test_store_startup_requires_approved_grant_and_prior_running_intent(
         await second.stop()  # Core shutdown drains but does not invent/revoke intent.
 
         third = server()
-        owner = await third.preservation_host()
+        owner = await third.owner()
         assert owner.mirrors.job(original.job_id).state == "interrupted"
         assert owner.mirrors.job(original.job_id).activity is None
         # Construction and repeated read requests must not consume the standing grant.
         for _ in range(3):
             assert (await owner.mirrors.page()).controller_job_id is None
         assert not MirrorLedger(data / "preservation/managed-mirror").running()
-        await third.start()
+        await third.resume()
         if mode == "finite":
             assert (await owner.mirrors.page()).controller_job_id is None
             assert not MirrorLedger(data / "preservation/managed-mirror").running()
@@ -176,8 +183,8 @@ async def test_store_startup_requires_approved_grant_and_prior_running_intent(
         assert owner.journal.setting("mirror-running-intent") is None
         await third.stop()
         fourth = server()
-        await fourth.start()
-        owner = await fourth.preservation_host()
+        await fourth.resume()
+        owner = await fourth.owner()
         assert (await owner.mirrors.page()).controller_job_id is None
         assert not MirrorLedger(data / "preservation/managed-mirror").running()
     finally:
@@ -194,12 +201,11 @@ async def test_node_lifetime_drains_mirror_and_preserves_approved_restart(
     models = tmp_path / "models"
     data.mkdir()
     models.mkdir()
-    monkeypatch.setattr(store_server, "SKULK_DATA_HOME", data)
     store = ModelStore(models)
-    servers: list[ModelStoreServer] = []
+    servers: list[LibraryHost] = []
 
-    def server() -> ModelStoreServer:
-        value = ModelStoreServer(store, host="127.0.0.1", port=0)
+    def server() -> LibraryHost:
+        value = held_library(data, store)
         servers.append(value)
         return value
 
@@ -221,8 +227,8 @@ async def test_node_lifetime_drains_mirror_and_preserves_approved_restart(
 
     try:
         first = server()
-        await first.start()
-        owner = await first.preservation_host()
+        await first.resume()
+        owner = await first.owner()
         await complete(
             owner,
             MirrorRequest(
@@ -271,7 +277,8 @@ async def test_node_lifetime_drains_mirror_and_preserves_approved_restart(
         ):
             monkeypatch.setattr(node, name, None, raising=False)
         node.node_id = NodeId()
-        node.store_server = second
+        node.store_server = None
+        node.library_host = second
         monkeypatch.setattr(skulk_main, "get_all_model_cards", cards)
         monkeypatch.setattr(skulk_main, "get_current_registry_cards", list)
         monkeypatch.setattr(skulk_main, "RESTART_RECOVERY_ENABLED", False)
@@ -287,7 +294,8 @@ async def test_node_lifetime_drains_mirror_and_preserves_approved_restart(
         with anyio.CancelScope() as outer:
 
             async def exit_node(_node: Node) -> None:
-                current_owner = await second.preservation_host()
+                await second.resume()
+                current_owner = await second.owner()
                 async with asyncio.timeout(30):
                     while (
                         status := await current_owner.mirrors.page()
@@ -306,9 +314,9 @@ async def test_node_lifetime_drains_mirror_and_preserves_approved_restart(
         assert len(resumed) == 1 and resumed[0] != original.job_id
         assert not MirrorLedger(data / "preservation/managed-mirror").running()
         third = server()
-        current_owner = await third.preservation_host()
+        current_owner = await third.owner()
         assert current_owner.mirrors.job(resumed[0]).state == "interrupted"
-        await third.start()
+        await third.resume()
         async with asyncio.timeout(30):
             while (
                 status := await current_owner.mirrors.page()

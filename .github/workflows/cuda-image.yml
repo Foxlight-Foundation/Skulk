@@ -13,21 +13,62 @@ on:
       - 'deployment/cuda/pod-start.sh'
       - 'deployment/cuda/pod-bootstrap.sh'
       - '.github/workflows/cuda-image.yml'
+      - 'deployment/cuda/image-inputs.sh'
       # Image inputs that live outside deployment/: the prebaked wheel is
       # version-pinned from uv.lock and built for .python-version, so a bump
       # to either must republish the image or bootstrap installs a stale tag.
       - 'uv.lock'
       - '.python-version'
 
-# One build at a time, newest wins: without this, two quick dev pushes can
-# race and leave :latest pointing at the older commit if its build finishes
-# last.
-concurrency:
-  group: cuda-pod-image
-  cancel-in-progress: true
-
 jobs:
+  inputs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
+      - id: compare
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Compare the entire push, including multi-commit updates. Only the
+          # llama-cpp-python version from uv.lock enters the CUDA image.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$BEFORE" =~ ^0+$ ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+          fi
+          prior=$(bash deployment/cuda/image-inputs.sh "$BEFORE")
+          current=$(bash deployment/cuda/image-inputs.sh HEAD)
+          if [[ "$prior" == "$current" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # An older inputs job may finish after a newer one.
+          git fetch --no-tags --depth=1 origin refs/heads/dev
+          latest=$(bash deployment/cuda/image-inputs.sh FETCH_HEAD)
+          if [[ "$current" == "$latest" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-and-push:
+    needs: inputs
+    if: needs.inputs.outputs.changed == 'true'
+    # Never evict another build, even a pending one. Recheck dev under
+    # this lock before moving the shared tag, regardless of queue order.
+    concurrency:
+      group: cuda-pod-image
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,14 +92,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push the commit tag
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deployment/cuda/Dockerfile
           push: true
-          tags: |
-            ghcr.io/foxlight-foundation/skulk-cuda-pod:latest
-            ghcr.io/foxlight-foundation/skulk-cuda-pod:${{ github.sha }}
+          tags: ghcr.io/foxlight-foundation/skulk-cuda-pod:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Update latest only if the image still matches dev
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ghcr.io/foxlight-foundation/skulk-cuda-pod
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin refs/heads/dev
+          built=$(bash deployment/cuda/image-inputs.sh HEAD)
+          latest=$(bash deployment/cuda/image-inputs.sh FETCH_HEAD)
+          if [[ "$built" == "$latest" ]]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          else
+            echo "Newer CUDA inputs on dev. Keeping only the commit tag."
+          fi

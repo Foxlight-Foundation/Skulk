@@ -3115,6 +3115,11 @@ def place_instance(
     # order) must not stamp the driver with a tag that would dispatch the
     # single-node in-process runner.
     stamped_runner_to_shard = dict(shard_assignments.runner_to_shard)
+    if command.require_sovereign_copy:
+        for runner, metadata in shard_assignments.runner_to_shard.items():
+            stamped_runner_to_shard[runner] = metadata.model_copy(
+                update={"require_sovereign_copy": True}
+            )
     for node_id, runner_id in shard_assignments.node_to_runner.items():
         resources = resolved_node_resources.get(node_id)
         compatible_backends = (
@@ -3431,6 +3436,13 @@ def _placement_intent_from_instance(
     return model_card, sharding, instance_meta, width
 
 
+def _requires_sovereign_copy(instance: Instance) -> bool:
+    return any(
+        shard.require_sovereign_copy
+        for shard in instance.shard_assignments.runner_to_shard.values()
+    )
+
+
 def fallback_command_for_refused_instance(
     instance: Instance, refusing_node: NodeId
 ) -> PlaceInstance:
@@ -3452,6 +3464,7 @@ def fallback_command_for_refused_instance(
     )
     return PlaceInstance(
         model_card=model_card,
+        require_sovereign_copy=_requires_sovereign_copy(instance),
         sharding=sharding,
         instance_meta=instance_meta,
         min_nodes=1,
@@ -3492,6 +3505,7 @@ def replacement_command_for_refused_instance(instance: Instance) -> PlaceInstanc
     )
     return PlaceInstance(
         model_card=model_card,
+        require_sovereign_copy=_requires_sovereign_copy(instance),
         sharding=sharding,
         instance_meta=instance_meta,
         min_nodes=width + 1,
@@ -3535,6 +3549,7 @@ def replacement_command_for_engine_refused_instance(
     )
     return PlaceInstance(
         model_card=model_card,
+        require_sovereign_copy=_requires_sovereign_copy(instance),
         sharding=sharding,
         instance_meta=instance_meta,
         min_nodes=width,
@@ -3569,6 +3584,7 @@ def replacement_command_for_download_failed_instance(
     )
     return PlaceInstance(
         model_card=model_card,
+        require_sovereign_copy=_requires_sovereign_copy(instance),
         sharding=sharding,
         instance_meta=instance_meta,
         min_nodes=width,

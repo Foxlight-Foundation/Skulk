@@ -39,7 +39,11 @@ from skulk.worker.engines.mlx.cache import (
     make_kv_cache,
     snapshot_ssm_states,
 )
-from skulk.worker.engines.mlx.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
+from skulk.worker.engines.mlx.constants import (
+    CONFIGURED_MAX_TOKENS,
+    DEFAULT_TOP_LOGPROBS,
+    MAX_TOKENS,
+)
 from skulk.worker.engines.mlx.generator.context_admission import admit_max_tokens
 from skulk.worker.engines.mlx.generator.generate import (
     ban_token_ids,
@@ -196,6 +200,12 @@ class _EngineTask:
     )
     prefill_tps: float = 0.0
     media_regions: list[MediaRegion] = field(default_factory=list)
+    generated_tokens: list[int] = field(default_factory=list)
+    has_non_kv: bool = False
+    ssm_snapshots: list[CacheSnapshot] = field(default_factory=list)
+    saved_prefix_index: int | None = None
+    saved_prefix_prompt: mx.array | None = None
+    save_prefix_cache: bool = True
 
     def __post_init__(self) -> None:
         self.stop_sequences = _stop_sequences(self.task_params)
@@ -286,8 +296,9 @@ class SkulkBatchGenerator:
         max_tokens = admit_max_tokens(
             prompt_tokens=len(all_prompt_tokens),
             requested_max_output_tokens=task_params.max_output_tokens,
-            default_max_output_tokens=MAX_TOKENS,
+            default_max_output_tokens=CONFIGURED_MAX_TOKENS,
             context_token_limit=self.context_token_limit,
+            fallback_max_output_tokens=MAX_TOKENS,
         )
 
         is_bench = task_params.bench
@@ -511,8 +522,9 @@ class SkulkBatchGenerator:
                 c.values = c._trim(trim_size, c.values)
                 c._idx = c.max_size
 
+        saved_after_prefill: tuple[int | None, mx.array | None] = (None, None)
         if use_prefix_cache:
-            self._save_prefix_cache(
+            saved_after_prefill = self._save_prefix_cache(
                 all_prompt_tokens,
                 list(cache),
                 cache_snapshots,
@@ -538,7 +550,16 @@ class SkulkBatchGenerator:
             logits_processors=[logits_processors],
         )
 
-        return register(uid, _prefill_tps)
+        uid = register(uid, _prefill_tps)
+        task_state = self._active_tasks[uid]
+        task_state.save_prefix_cache = use_prefix_cache
+        task_state.has_non_kv = has_non_kv_caches(cache)
+        if cache_snapshots:
+            task_state.ssm_snapshots = list(cache_snapshots)
+        task_state.saved_prefix_index, task_state.saved_prefix_prompt = (
+            saved_after_prefill
+        )
+        return uid
 
     def _record_prefill(self, uid: int, processed: int, total: int) -> None:
         state = self._active_tasks.get(uid)
@@ -558,7 +579,10 @@ class SkulkBatchGenerator:
                     extracted = self._mlx_gen.extract_cache([uid])
                     if uid in extracted:
                         mid_cache = cast(KVCacheType, extracted[uid][0])
-                        if cache_length(mid_cache) == state.prefix_hit_length + processed:
+                        if (
+                            cache_length(mid_cache)
+                            == state.prefix_hit_length + processed
+                        ):
                             pending.ssm_snapshots.append(snapshot_ssm_states(mid_cache))
                             bounded = bound_ssm_snapshots(pending.ssm_snapshots)
                             pending.ssm_snapshots = (
@@ -598,16 +622,21 @@ class SkulkBatchGenerator:
             cache = cast(KVCacheType, self._mlx_gen.extract_cache([uid])[uid][0])
             if cache_length(cache) != state.prefix_hit_length + processed:
                 logger.warning("Skipping prefix snapshot with unexpected length")
+                state.save_prefix_cache = False
                 return
         except Exception:
             # A prefix snapshot is optional, just as on the synchronous path.
             logger.exception("Could not extract the batched prompt cache")
+            state.save_prefix_cache = False
             return
         cache_snapshots: list[CacheSnapshot] | None = None
         if pending.has_non_kv:
             pending.ssm_snapshots.append(snapshot_ssm_states(cache))
             cache_snapshots = bound_ssm_snapshots(pending.ssm_snapshots)
-        self._save_prefix_cache(
+        state.has_non_kv = pending.has_non_kv
+        if cache_snapshots:
+            state.ssm_snapshots = list(cache_snapshots)
+        state.saved_prefix_index, state.saved_prefix_prompt = self._save_prefix_cache(
             state.all_prompt_tokens,
             cache,
             cache_snapshots,
@@ -647,7 +676,10 @@ class SkulkBatchGenerator:
             if response.finish_reason is not None:
                 state.detokenizer.finalize()
             text = state.detokenizer.last_segment
+            kv_prefix_cache = getattr(self, "kv_prefix_cache", None)
             state.completion_tokens += 1
+            if state.save_prefix_cache and kv_prefix_cache is not None:
+                state.generated_tokens.append(int(response.token))
 
             state.reasoning.add(int(response.token))
 
@@ -736,11 +768,31 @@ class SkulkBatchGenerator:
             )
 
             if is_done:
+                finished_cache: KVCacheType | None = None
                 if response.finish_reason is None:
                     # A user-supplied stop sequence ended this task before MLX
                     # hit EOS or max_tokens; remove the UID from BatchGenerator
                     # so its Metal KV cache and decode slot are released now.
-                    self._mlx_gen.remove([response.uid])
+                    want_cache = state.save_prefix_cache and kv_prefix_cache is not None
+                    if want_cache:
+                        removed = self._mlx_gen.remove(
+                            [response.uid], return_prompt_caches=True
+                        )
+                        if isinstance(removed, dict) and response.uid in removed:
+                            finished_cache = cast(KVCacheType, removed[response.uid][0])
+                    else:
+                        self._mlx_gen.remove([response.uid])
+                elif state.save_prefix_cache and kv_prefix_cache is not None:
+                    raw_cache = getattr(response, "prompt_cache", None)
+                    if raw_cache is not None:
+                        finished_cache = cast(KVCacheType, raw_cache)
+                if (
+                    finished_cache is not None
+                    and state.save_prefix_cache
+                    and kv_prefix_cache is not None
+                    and state.generated_tokens
+                ):
+                    self._save_completed_prefix_cache(state, finished_cache)
                 del self._active_tasks[response.uid]
             elif (
                 state.max_stop_len > 0
@@ -767,6 +819,76 @@ class SkulkBatchGenerator:
     def close(self) -> None:
         self._mlx_gen.close()
 
+    def _save_completed_prefix_cache(
+        self,
+        state: _EngineTask,
+        finished_cache: KVCacheType,
+    ) -> None:
+        """Persist prompt + generated assistant tokens so multi-turn follow-ups hit KV cache."""
+        if self.kv_prefix_cache is None or not state.generated_tokens:
+            return
+        try:
+            for c in finished_cache:
+                if (
+                    isinstance(c, RotatingKVCache)
+                    and c.keys is not None
+                    and c.values is not None
+                    and c.keys.shape[2] > c.max_size
+                ):
+                    trim_size = c.keys.shape[2] - c.max_size
+                    c.keys = c._trim(trim_size, c.keys)
+                    c.values = c._trim(trim_size, c.values)
+                    c._idx = c.max_size
+
+            gen_tokens = mx.array(
+                state.generated_tokens, dtype=state.all_prompt_tokens.dtype
+            )
+            full_tokens = mx.concatenate([state.all_prompt_tokens, gen_tokens])
+            cached_len = cache_length(finished_cache)
+            prompt_len = len(state.all_prompt_tokens)
+            if cached_len <= prompt_len or cached_len > len(full_tokens):
+                return
+            tokens_to_save = (
+                full_tokens
+                if cached_len == len(full_tokens)
+                else full_tokens[:cached_len]
+            )
+            snapshots: list[CacheSnapshot] | None = None
+            if state.has_non_kv:
+                merged_snaps = list(state.ssm_snapshots)
+                merged_snaps.append(snapshot_ssm_states(finished_cache))
+                snapshots = bound_ssm_snapshots(merged_snaps)
+
+            index = state.saved_prefix_index
+            prompts = self.kv_prefix_cache.prompts
+            if (
+                index is not None
+                and index < len(prompts)
+                and prompts[index] is state.saved_prefix_prompt
+            ):
+                self.kv_prefix_cache.update_kv_cache(
+                    index,
+                    tokens_to_save,
+                    finished_cache,
+                    snapshots,
+                    restore_pos=prompt_len,
+                    media_regions=state.media_regions or None,
+                )
+            else:
+                self._save_prefix_cache(
+                    tokens_to_save,
+                    finished_cache,
+                    snapshots,
+                    prompt_len,
+                    None,
+                    state.task_params,
+                    state.media_regions or None,
+                )
+        except Exception:
+            logger.debug(
+                "Failed to save completed assistant prefix cache", exc_info=True
+            )
+
     def _save_prefix_cache(
         self,
         all_prompt_tokens: mx.array,
@@ -776,9 +898,9 @@ class SkulkBatchGenerator:
         matched_index: int | None,
         task_params: TextGenerationTaskParams,
         media_regions: list[MediaRegion] | None = None,
-    ) -> None:
+    ) -> tuple[int | None, mx.array | None]:
         if self.kv_prefix_cache is None:
-            return
+            return None, None
 
         try:
             hit_ratio = (
@@ -789,7 +911,7 @@ class SkulkBatchGenerator:
             if matched_index is not None and should_update_prefix_cache(
                 prefix_hit_length, hit_ratio, task_params, self.tokenizer
             ):
-                self.kv_prefix_cache.update_kv_cache(
+                updated_index = self.kv_prefix_cache.update_kv_cache(
                     matched_index,
                     all_prompt_tokens,
                     cache,
@@ -797,14 +919,17 @@ class SkulkBatchGenerator:
                     restore_pos=prefix_hit_length,
                     media_regions=media_regions,
                 )
-            else:
-                self.kv_prefix_cache.add_kv_cache(
-                    all_prompt_tokens,
-                    cache,
-                    cache_snapshots,
-                    media_regions=media_regions,
-                    matched_index=matched_index,
-                    restore_pos=prefix_hit_length,
-                )
+                return updated_index, self.kv_prefix_cache.prompts[updated_index]
+            saved_index = self.kv_prefix_cache.add_kv_cache(
+                all_prompt_tokens,
+                cache,
+                cache_snapshots,
+                media_regions=media_regions,
+                matched_index=matched_index,
+                restore_pos=prefix_hit_length,
+            )
+            if 0 <= saved_index < len(self.kv_prefix_cache.prompts):
+                return saved_index, self.kv_prefix_cache.prompts[saved_index]
         except Exception:
             logger.warning("Failed to save prefix cache", exc_info=True)
+        return None, None

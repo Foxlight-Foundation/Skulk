@@ -2,11 +2,12 @@ import os
 from typing import Literal, cast
 
 from skulk.shared.constants import (
-    DEFAULT_MAX_OUTPUT_TOKENS as SHARED_DEFAULT_MAX_OUTPUT_TOKENS,
-)
-from skulk.shared.constants import (
+    CONFIGURED_MAX_OUTPUT_TOKENS,
     MAX_OUTPUT_TOKENS,
     preferred_env_value,
+)
+from skulk.shared.constants import (
+    DEFAULT_MAX_OUTPUT_TOKENS as SHARED_DEFAULT_MAX_OUTPUT_TOKENS,
 )
 from skulk.shared.models.engine_memory_settings import observe_engine_memory_settings
 
@@ -22,6 +23,7 @@ ATTENTION_KV_BITS: int | None = 4
 # engines because it is an API contract, not an MLX implementation detail.
 DEFAULT_MAX_OUTPUT_TOKENS: int = SHARED_DEFAULT_MAX_OUTPUT_TOKENS
 MAX_TOKENS: int = MAX_OUTPUT_TOKENS
+CONFIGURED_MAX_TOKENS: int | None = CONFIGURED_MAX_OUTPUT_TOKENS
 MAX_KV_SIZE: int | None = 3200
 KEEP_KV_SIZE: int | None = 1600
 QUANTIZE_MODEL_MODE: str | None = "affine"

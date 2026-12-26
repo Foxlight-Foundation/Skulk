@@ -176,6 +176,7 @@ def placement_intent_of(
     return PlacementIntent(
         model_id=instance.shard_assignments.model_id,
         sharding=intent.sharding,
+        require_sovereign_copy=intent.require_sovereign_copy,
         instance_meta=intent.instance_meta,
         min_nodes=intent.min_nodes,
         requested_context_tokens=intent.requested_context_tokens,

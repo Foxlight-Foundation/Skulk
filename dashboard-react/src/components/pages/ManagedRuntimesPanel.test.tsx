@@ -32,6 +32,8 @@ let listing: CatalogEntry[] | null;
 let updates: string[];
 // Whether the host refuses to start the release.
 let refuseStart: boolean;
+// Whether the host refuses a stop or an uninstall.
+let refuseWithdraw: boolean;
 
 function makeStore() {
   return configureStore({ reducer: { [apiSlice.reducerPath]: apiSlice.reducer }, middleware: (defaults) => defaults().concat(apiSlice.middleware) });
@@ -88,6 +90,7 @@ beforeEach(async () => {
   listing = null;
   updates = [];
   refuseStart = false;
+  refuseWithdraw = false;
   localStorage.removeItem('skulk-plugin-install-journeys');
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
@@ -103,6 +106,7 @@ beforeEach(async () => {
         return response(operation);
       }
       if (body?.action === 'activate' && refuseStart) return response({ detail: 'The installation changed since it was read. Refresh it, then try again.' }, 409);
+      if (body?.action !== 'activate' && refuseWithdraw) return response({ detail: 'The installation changed since it was read. Refresh it, then try again.' }, 409);
       const id = String(body?.operation_id);
       operation = { request: { operation_id: id, action: body?.action === 'uninstall' ? 'uninstall' : 'disable' }, state: 'applying', error_code: null };
       runtime = { ...runtime, operation_id: id, operation_state: 'applying' };
@@ -320,6 +324,41 @@ it('routes menu withdrawals through the existing operation fence and refuses dup
   expect(action.disabled).toBe(true);
   await act(async () => action.click());
   expect(posts).toHaveLength(1);
+});
+
+it('releases the actions and gives the host reason when a stop or uninstall is refused', async () => {
+  refuseWithdraw = true;
+  await act(async () => {
+    [...host.querySelectorAll('button')].find(item => item.getAttribute('aria-label') === 'Close')?.click();
+  });
+  const menu = host.querySelector('details')!;
+  await act(async () => { menu.open = true; });
+  await click('Uninstall plugin…');
+  await contains('Nothing was changed. The host said: The installation changed since it was read.');
+  expect(host.textContent).not.toContain('did not return a confirmed result');
+  // Nothing was started, so the fence is released: the owner can try again.
+  const action = [...host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === 'Uninstall plugin…')!;
+  expect(action.disabled).toBe(false);
+  refuseWithdraw = false;
+  await act(async () => { menu.open = true; });
+  await click('Uninstall plugin…');
+  await act(async () => { await vi.waitFor(() => expect(posts).toHaveLength(2)); });
+});
+
+it('shows a refused stop even after a completed activation', async () => {
+  refuseWithdraw = true;
+  operation = { request: { operation_id: '1'.repeat(32), action: 'activate' }, state: 'complete', error_code: null };
+  runtime = { ...runtime, operation_id: '1'.repeat(32), operation_state: 'complete' };
+  await remount();
+  await act(async () => {
+    [...host.querySelectorAll('button')].find(item => item.getAttribute('aria-label') === 'Close')?.click();
+  });
+  const menu = host.querySelector('details')!;
+  await act(async () => { menu.open = true; });
+  await click('Stop plugin');
+  await contains('Nothing was changed. The host said: The installation changed since it was read.');
+  const action = [...host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === 'Stop plugin')!;
+  expect(action.disabled).toBe(false);
 });
 
 const strayId = 'managed.9598f7f0' + '0'.repeat(24);

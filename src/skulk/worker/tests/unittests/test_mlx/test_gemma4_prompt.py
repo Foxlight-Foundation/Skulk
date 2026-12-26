@@ -1,9 +1,14 @@
+from types import SimpleNamespace
 from typing import cast
 
+import pytest
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from skulk.worker.engines.mlx import vision as vision_module
-from skulk.worker.engines.mlx.gemma4_prompt import render_gemma4_prompt
+from skulk.worker.engines.mlx.gemma4_prompt import (
+    gemma4_has_no_empty_thought_channel,
+    render_gemma4_prompt,
+)
 
 
 def test_render_gemma4_prompt_appends_empty_thought_channel_when_thinking_disabled():
@@ -41,6 +46,24 @@ def test_render_gemma4_prompt_can_suppress_empty_thought_channel_for_warmup():
     assert prompt.endswith("<|turn>model\n")
     assert "<|channel>thought" not in prompt
     assert "<channel|>" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("template", "absent"),
+    [
+        (r"{{- '<|turn>model\n' -}}", True),
+        (r"{{- '<|turn>model\n' -}}{{- '<|channel>thought\n<channel|>' -}}", False),
+        (r"'<|channel>thought\n' + thinking_text + '\n<channel|>'", True),
+        (None, False),
+    ],
+)
+def test_the_models_own_template_decides_about_the_empty_channel(
+    template: str | None, absent: bool
+) -> None:
+    """E2B and E4B answer with their thoughts when they are given one."""
+    tokenizer = SimpleNamespace(chat_template=template)
+
+    assert gemma4_has_no_empty_thought_channel(tokenizer) is absent
 
 
 def test_render_gemma4_prompt_keeps_think_marker_when_thinking_enabled():

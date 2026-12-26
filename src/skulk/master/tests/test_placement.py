@@ -243,7 +243,10 @@ def test_get_instance_placements_one_node_exact_fit_is_rejected() -> None:
         place_instance(cic, topology, {}, node_memory, node_network)
 
 
-def test_get_instance_placements_one_node_fits_with_extra_memory() -> None:
+@pytest.mark.parametrize("required", [False, True])
+def test_get_instance_placements_one_node_fits_with_extra_memory(
+    required: bool,
+) -> None:
     topology = Topology()
     node_id = NodeId()
     topology.add_node(node_id)
@@ -259,12 +262,22 @@ def test_get_instance_placements_one_node_fits_with_extra_memory() -> None:
             tasks=[ModelTask.TextGeneration],
         ),
     )
+    if required:
+        cic = cic.model_copy(update={"require_sovereign_copy": True})
+    assert ("require_sovereign_copy" in cic.model_dump_json()) is required
     placements = place_instance(cic, topology, {}, node_memory, node_network)
 
     assert len(placements) == 1
     instance_id = list(placements.keys())[0]
     instance = placements[instance_id]
     assert instance.shard_assignments.model_id == "test-model"
+    (shard,) = instance.shard_assignments.runner_to_shard.values()
+    assert shard.require_sovereign_copy is required
+    assert ("require_sovereign_copy" in shard.model_dump_json()) is required
+    assert (
+        replacement_command_for_refused_instance(instance).require_sovereign_copy
+        is required
+    )
     assert len(instance.shard_assignments.node_to_runner) == 1
     assert len(instance.shard_assignments.runner_to_shard) == 1
     assert len(instance.shard_assignments.runner_to_shard) == 1
@@ -1698,6 +1711,30 @@ def test_all_management_nodes_fail_to_place() -> None:
                 node_b: NodeResources(participation="management"),
             },
         )
+
+
+def test_capability_node_excluded_from_placement() -> None:
+    """A node declaring participation="capability" never receives inference shards."""
+    topology, node_a, node_b, node_memory, node_network = _two_node_topology()
+    command = place_instance_command(_small_model_card())
+
+    placements = place_instance(
+        command,
+        topology,
+        {},
+        node_memory,
+        node_network,
+        node_resources={
+            node_a: NodeResources(
+                participation="capability", backends=frozenset(), api_available=False
+            ),
+            node_b: NodeResources(participation="full"),
+        },
+    )
+
+    assert len(placements) == 1
+    instance = next(iter(placements.values()))
+    assert set(instance.shard_assignments.node_to_runner.keys()) == {node_b}
 
 
 def test_backend_incompatible_node_is_excluded() -> None:

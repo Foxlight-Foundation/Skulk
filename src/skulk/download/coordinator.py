@@ -504,6 +504,11 @@ class DownloadCoordinator:
     async def _sync_config(self, config_yaml: str) -> None:
         """Write received config YAML to the local config file and
         apply runtime-effective settings (e.g., KV cache backend)."""
+        if os.environ.get("SKULK_NODE_PARTICIPATION", "").strip().lower() == "capability":
+            logger.debug(
+                "DownloadCoordinator: ignoring SyncConfig on capability-participation node"
+            )
+            return
         config_path = resolve_config_path()
         from skulk.store.config import (
             config_text_is_first_start,
@@ -792,6 +797,15 @@ class DownloadCoordinator:
         )
 
         active_scope = self.active_downloads.get(model_id)
+        source_changed = status is not None and (
+            status.shard_metadata.require_sovereign_copy != shard.require_sovereign_copy
+            and (shard.require_sovereign_copy or isinstance(status, DownloadFailed))
+        )
+        if active_scope is not None and source_changed and not artifact_changed:
+            # Let the independent attempt finish. Recheck this request through
+            # its own source before publishing a matching completion.
+            self._pending_download_starts[model_id] = shard
+            return
         retrying_failed = (
             retry_failed and isinstance(status, DownloadFailed) and not artifact_changed
         )
@@ -856,10 +870,10 @@ class DownloadCoordinator:
 
         # Check if already downloading, complete, or recently failed
         if status is not None:
-            if artifact_changed:
+            if artifact_changed or source_changed:
                 logger.info(
                     f"DownloadCoordinator: {model_id} has stale "
-                    f"{type(status).__name__} state from another artifact; "
+                    f"{type(status).__name__} state from another artifact or source; "
                     "starting a fresh download"
                 )
                 del self.download_status[model_id]
@@ -913,7 +927,13 @@ class DownloadCoordinator:
         # models with speculative decoding silently unavailable (codex
         # review on the launch-smoke fix). Fall through to the download
         # path instead so the companion gets fetched.
-        found_path = await self._resolve_or_refresh_complete_artifact(shard)
+        # Only the Library staging path checks the source marker and the
+        # approved generation together. A generic installed file is insufficient.
+        found_path = (
+            None
+            if shard.require_sovereign_copy
+            else await self._resolve_or_refresh_complete_artifact(shard)
+        )
         if found_path is not None and not await asyncio.to_thread(
             model_companions_present_on_disk, shard.model_card
         ):
@@ -947,6 +967,14 @@ class DownloadCoordinator:
 
         # Check initial status from downloader
         try:
+            # A direct downloader can contact the Hub even for a status check.
+            if shard.require_sovereign_copy and not isinstance(
+                self.shard_downloader, ModelStoreDownloader
+            ):
+                raise ValueError(
+                    "This node cannot reach the Sovereign Library. "
+                    "Reconnect your Library and try again."
+                )
             initial_progress = (
                 await self.shard_downloader.get_shard_download_status_for_shard(shard)
             )
@@ -969,7 +997,7 @@ class DownloadCoordinator:
                 shard,
                 Path(self._model_dir(model_id)),
             )
-            if initial_progress.status == "complete"
+            if initial_progress.status == "complete" and not shard.require_sovereign_copy
             else None
         )
         if initial_progress.status == "complete" and completed_path is not None:

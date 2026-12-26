@@ -139,8 +139,11 @@ complete manifest still validate.
 An operator store deletion writes a durable alias tombstone before removing
 the canonical generation. Reconciliation continues to report any node caches
 that missed the best-effort eviction, but it will not import the deleted base
-artifact or companions owned by that base card. The tombstone remains through
-restarts; a later explicit, successfully completed store download clears it.
+artifact or companions owned by that base card. Music components and video
+companions belong to every model that uses them, so one stays while another
+stored model needs it. Once none does, it is not imported again, whatever name a
+node cached it under. The tombstone remains through restarts; a later explicit,
+successfully completed store download or recovery-kit restore clears it.
 
 ### GGUF repositories download only the pinned quantization
 
@@ -451,6 +454,13 @@ records are dropped from cluster state. This path is unconditional: it ignores
 both `cleanup_on_deactivate` and the recency budget, because once the canonical
 copy is gone the staged copies are orphans. Use it to remove a model everywhere
 and reclaim its disk fleet-wide in one call.
+
+Deleting a model also deletes the store's copy of any companion only it used:
+separate prediction heads, a draft or assistant model, split vision weights, or
+image and video components. A companion stays when another stored model, or one
+still downloading, uses it, and when the store holds a model it has no card for
+and so cannot rule out. Nodes reclaim their staged companion copies under the
+ordinary staging rules.
 
 ### Reclaiming disk manually
 

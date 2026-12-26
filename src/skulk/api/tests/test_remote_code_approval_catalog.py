@@ -144,6 +144,10 @@ async def test_ordinary_model_add_waits_for_catalog_convergence(
         convergence,
     )
 
+    old = card.model_copy(update={"source_revision": "a" * 40})
+    monkeypatch.setattr(
+        API, "_effective_model_card", staticmethod(lambda *_args: (old, None))
+    )
     result = await api.add_custom_model(
         AddCustomModelParams(model_id=card.model_id),
         _authenticated_gateway_request(),
@@ -152,6 +156,7 @@ async def test_ordinary_model_add_waits_for_catalog_convergence(
 
     assert isinstance(forwarded.command, AddCustomModelCard)
     assert result.id == str(card.model_id)
+    assert result.source_revision == card.source_revision
     convergence.assert_awaited_once_with(card, forwarded.command.command_id)
 
 

@@ -40,6 +40,23 @@ bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
 
+- **wire-neutral** (2026-12-20): local host-side concurrency, memory, and
+  build-surface improvements only. `Swarm::spawn_with_peer_count` runs the
+  libp2p swarm loop on a dedicated Tokio task with a non-blocking, event- and
+  byte-bounded inbound handoff queue so Python GIL/GC stalls or slow consumers
+  cannot block libp2p pings, gossipsub heartbeats, Yamux keepalives, or
+  `ToSwarm` commands. `ZenohSession` keeps inbound samples as ref-counted
+  `ZBytes` through the in-process channel (avoiding a double copy across PyO3),
+  switches the cached publisher map to `RwLock` (with monotonic `fetch_max`
+  recency updates), adds synchronous `try_recv_many`, and bounds local Zenoh
+  TX threads (`transport/link/tx/threads = 1`). Cargo manifests trim unused
+  `libp2p`, `zenoh`, and `tokio` features while preserving every active
+  transport and protocol (`tcp`, `pnet`, `noise`, `yamux`, `mdns`, `ping`,
+  `gossipsub`, `ed25519`, Zenoh `tls/` over TCP + multicast scouting +
+  `access-control`). Protocol ids, topics, framing, `max_transmit_size` limits,
+  behaviour composition, key derivation, and TLS/access policy are unchanged,
+  so `NETWORK_VERSION` remains v0.0.3.
+
 - **wire-neutral** (2026-12-15): local host-side performance and resource bounds
   only. `ZenohSession` bounds its cached publisher map with a 512-entry LRU so
   churned peer node IDs do not accumulate stale publisher handles across

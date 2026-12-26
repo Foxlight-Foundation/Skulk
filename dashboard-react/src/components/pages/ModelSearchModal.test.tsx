@@ -46,3 +46,43 @@ it('offers native artifacts for download while excluding delegated chat models',
     vi.unstubAllGlobals();
   }
 });
+
+it('downloads the compiled alias, pinned revision and first shard returned by Add Model', async () => {
+  const revision = 'a'.repeat(40);
+  const downloads: Array<[string, unknown]> = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+    const url = String(input);
+    if (url === '/models') return Response.json({ data: [] });
+    if (url.startsWith('/models/search')) return Response.json([{
+      id: 'org/tiny', author: 'org', downloads: 10, likes: 1, tags: [],
+      last_modified: '2026-10-01', matched_file: 'Q8-00002-of-00002.gguf',
+    }]);
+    if (url === '/models/add') return Response.json({
+      id: 'org/tiny@q8', artifact_file: 'Q8-00001-of-00002.gguf', source_revision: revision,
+    });
+    if (url.endsWith('/download')) downloads.push([url, JSON.parse(String(options?.body))]);
+    return Response.json({ status: 'downloading' });
+  }));
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const started = vi.fn();
+  try {
+    await act(async () => { root.render(<ThemeProvider theme={darkTheme}>
+      <ModelSearchModal open onClose={vi.fn()} existingModelIds={new Set()} activeDownloads={[]} onDownloadStarted={started} />
+    </ThemeProvider>); });
+    const tab = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Hugging Face'))!;
+    await act(async () => { await userEvent.click(tab); });
+    const add = () => container.querySelector<HTMLButtonElement>('[aria-label="Add and download org/tiny"]');
+    await expect.poll(add).toBeTruthy();
+    await act(async () => { await userEvent.click(add()!); });
+    expect(downloads).toEqual([['/store/models/org%2Ftiny%40q8/download', {
+      gguf_file: 'Q8-00001-of-00002.gguf', source_revision: revision,
+    }]]);
+    expect(started).toHaveBeenCalledWith('org/tiny@q8');
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

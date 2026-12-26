@@ -465,8 +465,17 @@ Dashboard component tests and the production build run locally with:
 ```bash
 cd dashboard-react
 npm run test
+npm run test:webkit
 npm run build
 ```
+
+`npm run test` runs every component test in Chromium. `npm run test:webkit`
+runs a smaller set in WebKit at a phone's size with touch input, because Safari
+and every iPhone browser use WebKit, which handles focus and input differently
+(it does not focus a pressed button). Install that browser once with
+`npx playwright install webkit`. Add a suite to the `webkit-phone` project in
+`vite.config.ts` when it covers menus, focus, pointer input or layout that a
+phone could see differently.
 
 The joined operator-access qualification is opt-in because it executes a real
 `paired-websocket-service` binary from the sibling `skulk-relay` repository.

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.assurance import (
     RetainedCard,
     retain_card,
@@ -30,7 +31,13 @@ from foxlight_model_preservation.models import (
 )
 from foxlight_model_preservation.operations import OperationControl
 from foxlight_model_preservation.signing import digest, encode_record
-from foxlight_model_preservation.storage import copy_exact, directory, open_file, pack
+from foxlight_model_preservation.storage import (
+    copy_exact,
+    directory,
+    open_file,
+    pack,
+    parent_directory,
+)
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from skulk.shared.models.model_cards import ModelCard
@@ -167,7 +174,11 @@ def _sources(
     roots = tuple(dict.fromkeys((model_directory.parent, *artifact_roots)))
     for index, (role, selection) in enumerate(companion_selections(record.model_card)):
         matches: dict[Path, _Source] = {}
-        aliases = (str(selection.model_id), str(selection.artifact_repository)) if role == "music_component" else (str(selection.model_id),)
+        aliases = (
+            (str(selection.model_id), str(selection.artifact_repository))
+            if role == "music_component"
+            else (str(selection.model_id),)
+        )
         for alias in dict.fromkeys(aliases):
             for root in roots:
                 for candidate in _artifact_directories(root, alias):
@@ -177,7 +188,8 @@ def _sources(
                     if child is not None and (
                         child.artifact_role == role
                         and child.artifact_model_id == alias
-                        and child.artifact_repository == str(selection.artifact_repository)
+                        and child.artifact_repository
+                        == str(selection.artifact_repository)
                         and child.artifact_revision == selection.source_revision
                         and companion_owner_matches(child, record.model_card)
                     ):
@@ -254,6 +266,7 @@ def preserve_installed(
     snapshot_parent: Path | None = None,
     before_publish: Callable[[str], None] | None = None,
     portable: bool = False,
+    consume_source: bool = False,
 ) -> str:
     """Snapshot and sign a complete private installed closure into an existing archive.
 
@@ -267,6 +280,9 @@ def preserve_installed(
     that must return successfully before archive publication begins.
     ``portable=True`` writes draft PMF with the exact original signed capture
     and full retained card/proof documents, using the same owner custody.
+    ``consume_source=True`` moves the files into the snapshot instead of copying
+    them. It is only for a private staged copy on the same drive that the caller
+    deletes afterwards, and it saves that drive one whole copy of the model.
     """
     sources = _sources(model_directory, artifact_roots)
     registry_source: RetainedCard | None = None
@@ -310,8 +326,13 @@ def preserve_installed(
         snapshot_device = snapshot_location.stat().st_dev
         reserve = 16 * 1024 * 1024
         snapshot_free = shutil.disk_usage(snapshot_location).free
-        archive_free = shutil.disk_usage(archive_descriptor).free
-        if snapshot_device == identity.st_dev:
+        archive_free = safefs.free_bytes(archive_descriptor)
+        if consume_source:
+            if archive_free < source_bytes + reserve:
+                raise PreservationCapacityError(
+                    "not enough space on preservation archive storage"
+                )
+        elif snapshot_device == identity.st_dev:
             if min(snapshot_free, archive_free) < 2 * source_bytes + reserve:
                 raise PreservationCapacityError(
                     "not enough space for a private snapshot and preservation copy"
@@ -342,14 +363,23 @@ def preserve_installed(
                     source_identity = os.fstat(origin)
                     for file in source.record.files:
                         path = canonical_path(file.path)
-                        with (
-                            open_file(origin, path) as incoming,
-                            open_file(output, path, write=True) as outgoing,
-                        ):
-                            copy_exact(
-                                incoming, outgoing, file.size_bytes, control=active
-                            )
-                            outgoing.flush()
+                        if consume_source:
+                            # Through the opened folders: on a drive that went
+                            # away, a path would lead to the disk underneath.
+                            with (
+                                parent_directory(origin, path) as (old, name),
+                                parent_directory(output, path, create=True) as (new, _),
+                            ):
+                                safefs.rename_at(old, name, new, name)
+                        else:
+                            with (
+                                open_file(origin, path) as incoming,
+                                open_file(output, path, write=True) as outgoing,
+                            ):
+                                copy_exact(
+                                    incoming, outgoing, file.size_bytes, control=active
+                                )
+                                outgoing.flush()
                         hasher = hashlib.sha256()
                         with open_file(output, path) as copied:
                             while chunk := copied.read(1024 * 1024):

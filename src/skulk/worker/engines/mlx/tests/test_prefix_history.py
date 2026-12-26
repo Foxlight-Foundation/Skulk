@@ -143,3 +143,66 @@ def test_eviction_precedes_replacement(
     store.add_kv_cache(latest, [_kv(98)], matched_index=0, restore_pos=78)
     assert len(store.prompts) == len(store.caches) == 2
     assert store.prompts[0] is survivor and store.prompts[1] is latest
+
+
+def test_add_kv_cache_returns_reused_slot_index_and_enforces_exact_single_node_cap(
+    store: KVPrefixCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reuse returns its own slot (not the last slot), and cap never retains cap + 1."""
+    import skulk.worker.engines.mlx.cache as cache_mod
+
+    conv_a = mx.arange(60)
+    conv_b = mx.arange(500, 560)
+    assert store.add_kv_cache(conv_a, [_kv(58)]) == 0
+    assert store.add_kv_cache(conv_b, [_kv(58)]) == 1
+
+    # A follow-up extending conversation A (index 0) reuses index 0, NOT index 1.
+    conv_a_next = mx.arange(90)
+    _, suffix, matched = store.get_kv_cache(Model(), conv_a_next)
+    assert matched == 0
+    saved = store.add_kv_cache(
+        conv_a_next,
+        [_kv(88)],
+        matched_index=matched,
+        restore_pos=len(conv_a_next) - len(suffix),
+    )
+    assert saved == 0
+    assert store.prompts[1] is conv_b
+
+    # Exact cap=1 on single-node retains only the newly added entry (never 2).
+    monkeypatch.setattr(cache_mod, "_MAX_PREFIX_CACHE_ENTRIES", 1)
+    conv_c = mx.arange(900, 960)
+    idx_c = store.add_kv_cache(conv_c, [_kv(58)])
+    assert idx_c == 0
+    assert len(store.caches) == 1
+    assert store.prompts[0] is conv_c
+
+    # Distributed group ignores the node-local entry cap so ranks cannot diverge.
+    dist_store = KVPrefixCache(cast(mx.distributed.Group, object()))
+    monkeypatch.setattr(dist_store, "get_memory_used_percentage", lambda: 0.0)
+    dist_store.add_kv_cache(mx.arange(40), [_kv(38)])
+    dist_store.add_kv_cache(mx.arange(200, 240), [_kv(38)])
+    assert len(dist_store.caches) == 2
+
+
+def test_unprotected_eviction_clears_single_entry_and_update_returns_shifted_index(
+    store: KVPrefixCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unprotected memory eviction empties a 1-entry cache; update returns shifted index."""
+    # 1. Single-entry cache under sustained memory pressure must evict cleanly (no ValueError).
+    store.add_kv_cache(mx.arange(50), [_kv(48)])
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 1.0)
+    assert store._evict_if_needed() is None  # pyright: ignore[reportPrivateUsage]
+    assert len(store.caches) == 0
+
+    # 2. update_kv_cache evicting an earlier slot returns the post-eviction shifted index.
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 0.0)
+    store.add_kv_cache(mx.arange(50), [_kv(48)])
+    store.add_kv_cache(mx.arange(200, 260), [_kv(58)])
+    pressure = iter([1.0, 0.0])
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: next(pressure))
+    grown = mx.arange(200, 280)
+    shifted = store.update_kv_cache(1, grown, [_kv(78)], None, restore_pos=58)
+    assert shifted == 0
+    assert len(store.prompts) == 1
+    assert store.prompts[0] is grown

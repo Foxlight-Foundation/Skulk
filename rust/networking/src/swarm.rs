@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 pub(crate) use crate::swarm::transport::data_plane_trust;
@@ -13,7 +13,7 @@ pub use behaviour::{Behaviour, BehaviourEvent};
 use futures_lite::{Stream, StreamExt};
 use libp2p::{PeerId, SwarmBuilder, identity, swarm::SwarmEvent};
 use libp2p_gossipsub as gossipsub;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// The current version of the network: this prevents devices running different versions of the
 /// software from interacting with each other.
@@ -156,6 +156,304 @@ pub struct Swarm {
     from_client: mpsc::Receiver<ToSwarm>,
 }
 
+struct QueueState {
+    events: VecDeque<FromSwarm>,
+    queued_bytes: usize,
+    closed: bool,
+    dropped_non_telemetry: u64,
+    last_drop_log: Option<Instant>,
+}
+
+/// Non-blocking bounded handoff queue from the dedicated Swarm driver to its
+/// consumer, enforcing both an event-count ceiling and an aggregate payload
+/// byte ceiling so the Swarm driver never stalls on a slow consumer and
+/// retained payloads stay strictly bounded.
+struct SwarmEventQueue {
+    state: StdMutex<QueueState>,
+    max_events: usize,
+    max_bytes: usize,
+    receiver_dropped: AtomicBool,
+    notify: Notify,
+}
+
+impl FromSwarm {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Message { data, .. } => data.len(),
+            Self::Discovered { .. } | Self::Expired { .. } => 0,
+        }
+    }
+
+    fn is_telemetry(&self) -> bool {
+        matches!(self, Self::Message { topic, .. } if topic == TELEMETRY_TOPIC)
+    }
+
+    fn is_election(&self) -> bool {
+        matches!(self, Self::Message { topic, .. } if topic == ELECTION_TOPIC)
+    }
+
+    fn is_ordinary_message(&self) -> bool {
+        matches!(self, Self::Message { .. }) && !self.is_telemetry() && !self.is_election()
+    }
+}
+
+impl SwarmEventQueue {
+    fn new(max_events: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(QueueState {
+                events: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+                dropped_non_telemetry: 0,
+                last_drop_log: None,
+            }),
+            max_events: max_events.max(1),
+            max_bytes: max_bytes.max(1),
+            receiver_dropped: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn evict_first_matching(
+        state: &mut QueueState,
+        predicate: impl Fn(&FromSwarm) -> bool,
+    ) -> Option<FromSwarm> {
+        let pos = state.events.iter().position(predicate)?;
+        let removed = state.events.remove(pos)?;
+        state.queued_bytes = state.queued_bytes.saturating_sub(removed.payload_bytes());
+        Some(removed)
+    }
+
+    fn fits(&self, state: &QueueState, item_bytes: usize) -> bool {
+        state.events.len() < self.max_events
+            && (state.events.is_empty()
+                || state.queued_bytes.saturating_add(item_bytes) <= self.max_bytes)
+    }
+
+    /// Enqueue `item` without blocking. Returns `false` if the receiver has
+    /// already been dropped.
+    fn push(&self, item: FromSwarm) -> bool {
+        if self.receiver_dropped.load(Ordering::Acquire) {
+            return false;
+        }
+        let item_bytes = item.payload_bytes();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return false;
+        }
+
+        if !self.fits(&state, item_bytes) {
+            // Shed lossy telemetry first: prefer evicting older queued
+            // telemetry so the latest telemetry or higher-priority control /
+            // election / connection events fit within the budget.
+            while !self.fits(&state, item_bytes)
+                && Self::evict_first_matching(&mut state, FromSwarm::is_telemetry).is_some()
+            {}
+        }
+
+        let mut keep_item = true;
+        if !self.fits(&state, item_bytes) {
+            if item.is_telemetry() {
+                // Queue is saturated with higher-priority work; drop incoming
+                // lossy telemetry rather than displacing control/election/connection events.
+                keep_item = false;
+            } else if item.is_ordinary_message() {
+                // Ordinary control traffic may evict older ordinary messages,
+                // but MUST NEVER evict election or connection events.
+                while !self.fits(&state, item_bytes)
+                    && Self::evict_first_matching(&mut state, FromSwarm::is_ordinary_message)
+                        .is_some()
+                {
+                    state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
+                }
+                if !self.fits(&state, item_bytes) {
+                    // Only election/connection events remain; drop the incoming
+                    // ordinary message instead of starving election or topology.
+                    state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
+                    keep_item = false;
+                }
+            } else {
+                // Protected event (election or connection state): evict oldest
+                // ordinary messages first, then oldest election message, and
+                // only fall back to front eviction if saturated with connections.
+                while !self.fits(&state, item_bytes) {
+                    let evicted =
+                        Self::evict_first_matching(&mut state, FromSwarm::is_ordinary_message)
+                            .or_else(|| {
+                                Self::evict_first_matching(&mut state, FromSwarm::is_election)
+                            })
+                            .or_else(|| {
+                                let front = state.events.pop_front()?;
+                                state.queued_bytes =
+                                    state.queued_bytes.saturating_sub(front.payload_bytes());
+                                Some(front)
+                            });
+                    if evicted.is_none() {
+                        break;
+                    }
+                    state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
+                }
+            }
+        }
+
+        if keep_item {
+            state.queued_bytes = state.queued_bytes.saturating_add(item_bytes);
+            state.events.push_back(item);
+        }
+        drop(state);
+        if keep_item {
+            self.notify.notify_one();
+        }
+        true
+    }
+
+    fn take_drop_log_snapshot(&self, state: &mut QueueState) -> Option<(usize, usize, u64)> {
+        if state.dropped_non_telemetry == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let should_log = state
+            .last_drop_log
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(10));
+        if !should_log {
+            return None;
+        }
+        let snapshot = (
+            state.events.len(),
+            state.queued_bytes,
+            state.dropped_non_telemetry,
+        );
+        state.dropped_non_telemetry = 0;
+        state.last_drop_log = Some(now);
+        Some(snapshot)
+    }
+
+    fn emit_drop_warning(&self, snapshot: Option<(usize, usize, u64)>) {
+        if let Some((events_len, queued_bytes, dropped)) = snapshot {
+            log::warn!(
+                "libp2p swarm inbound queue saturated (events={}, bytes={}, max_events={}, max_bytes={}); shed {} non-telemetry event(s) to keep swarm driver responsive",
+                events_len,
+                queued_bytes,
+                self.max_events,
+                self.max_bytes,
+                dropped,
+            );
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Ensures the queue is closed and waiting receivers are woken even if the
+/// spawned driver task is aborted before it starts or mid-poll.
+struct QueueCloseGuard(Arc<SwarmEventQueue>);
+
+impl Drop for QueueCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Consumer half of the bounded non-blocking Swarm event queue.
+pub struct SwarmEventReceiver {
+    queue: Arc<SwarmEventQueue>,
+}
+
+impl SwarmEventReceiver {
+    /// Synchronously drain up to `limit` already-queued events without
+    /// suspending or entering Tokio.
+    #[must_use]
+    pub fn try_recv_many(&mut self, limit: usize) -> Vec<FromSwarm> {
+        let limit = limit.max(1);
+        let (batch, drop_snapshot) = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let take = state.events.len().min(limit);
+            let mut batch = Vec::with_capacity(take);
+            for _ in 0..take {
+                if let Some(ev) = state.events.pop_front() {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(ev.payload_bytes());
+                    batch.push(ev);
+                }
+            }
+            let snapshot = self.queue.take_drop_log_snapshot(&mut state);
+            (batch, snapshot)
+        };
+        // Emit saturation warnings on the consumer path after releasing the
+        // mutex so the Swarm driver never waits on the Python log bridge / GIL.
+        self.queue.emit_drop_warning(drop_snapshot);
+        batch
+    }
+
+    /// Await the next queued event, or `None` once the driver has stopped and
+    /// all queued events have been drained.
+    pub async fn recv(&mut self) -> Option<FromSwarm> {
+        self.recv_many(1).await.into_iter().next()
+    }
+
+    /// Await at least one queued event and drain up to `limit` ready events in
+    /// one lock acquisition. Returns an empty vector once the driver closes.
+    pub async fn recv_many(&mut self, limit: usize) -> Vec<FromSwarm> {
+        let limit = limit.max(1);
+        loop {
+            // Register the notification future BEFORE checking the queue so a
+            // concurrent push between lock release and `.await` cannot be lost.
+            let notified = self.queue.notify.notified();
+            let ready = {
+                let mut state = self
+                    .queue
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.events.is_empty() {
+                    let take = state.events.len().min(limit);
+                    let mut batch = Vec::with_capacity(take);
+                    for _ in 0..take {
+                        if let Some(ev) = state.events.pop_front() {
+                            state.queued_bytes =
+                                state.queued_bytes.saturating_sub(ev.payload_bytes());
+                            batch.push(ev);
+                        }
+                    }
+                    let snapshot = self.queue.take_drop_log_snapshot(&mut state);
+                    Some((batch, snapshot))
+                } else if state.closed {
+                    let snapshot = self.queue.take_drop_log_snapshot(&mut state);
+                    Some((Vec::new(), snapshot))
+                } else {
+                    None
+                }
+            };
+            if let Some((batch, drop_snapshot)) = ready {
+                self.queue.emit_drop_warning(drop_snapshot);
+                return batch;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for SwarmEventReceiver {
+    fn drop(&mut self) {
+        self.queue.receiver_dropped.store(true, Ordering::Release);
+        self.queue.close();
+    }
+}
+
 impl Swarm {
     pub fn into_stream(self) -> Pin<Box<dyn Stream<Item = FromSwarm> + Send>> {
         self.into_stream_with_peer_count(Arc::new(AtomicUsize::new(0)))
@@ -200,6 +498,61 @@ impl Swarm {
             }
         };
         Box::pin(stream)
+    }
+
+    /// Spawn a dedicated Tokio driver task that continuously polls the libp2p
+    /// swarm and forwards filtered events through a non-blocking queue bounded
+    /// by both event count (`max_events`) and aggregate payload bytes (`max_bytes`).
+    ///
+    /// Because enqueuing never awaits on the consumer, Python GIL/GC pauses or
+    /// receive stalls cannot block libp2p pings, gossipsub heartbeats, Yamux
+    /// keepalives, mDNS discovery, or `ToSwarm` commands.
+    #[must_use]
+    pub fn spawn_with_peer_count(
+        self,
+        connected_peers: Arc<AtomicUsize>,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> (SwarmEventReceiver, tokio::task::JoinHandle<()>) {
+        let Self {
+            mut swarm,
+            mut from_client,
+        } = self;
+        let queue = SwarmEventQueue::new(max_events, max_bytes);
+        let close_guard = QueueCloseGuard(Arc::clone(&queue));
+        let handle = tokio::spawn(async move {
+            let close_guard = close_guard;
+            let driver_queue = &close_guard.0;
+            let mut telemetry_no_peer_reporter = TelemetryNoPeerReporter::default();
+            loop {
+                tokio::select! {
+                    msg = from_client.recv() => {
+                        let Some(msg) = msg else { break };
+                        on_message(&mut swarm, msg, &mut telemetry_no_peer_reporter);
+                    }
+                    event = swarm.next() => {
+                        let Some(event) = event else { break };
+                        if matches!(
+                            &event,
+                            SwarmEvent::ConnectionEstablished { .. }
+                                | SwarmEvent::ConnectionClosed { .. }
+                                | SwarmEvent::Behaviour(BehaviourEvent::Discovery(
+                                    discovery::Event::ConnectionEstablished { .. }
+                                        | discovery::Event::ConnectionClosed { .. }
+                                ))
+                        ) {
+                            connected_peers.store(swarm.connected_peers().count(), Ordering::Release);
+                        }
+                        if let Some(item) = filter_swarm_event(event)
+                            && !driver_queue.push(item)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (SwarmEventReceiver { queue }, handle)
     }
 }
 
@@ -655,12 +1008,15 @@ mod behaviour {
 #[cfg(test)]
 mod tests {
     use super::{
-        ELECTION_TOPIC, LISTEN_FAILURE_PREFIX, TELEMETRY_TOPIC, TelemetryNoPeerReporter,
-        TelemetrySubscriberSnapshot, behaviour::Behaviour, create_swarm, listen_failure,
-        telemetry_subscriber_snapshot,
+        ELECTION_TOPIC, FromSwarm, LISTEN_FAILURE_PREFIX, SwarmEventQueue, SwarmEventReceiver,
+        TELEMETRY_TOPIC, TelemetryNoPeerReporter, TelemetrySubscriberSnapshot, ToSwarm,
+        behaviour::Behaviour, create_swarm, listen_failure, telemetry_subscriber_snapshot,
     };
     use libp2p::{gossipsub, identity};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
+    use tokio::sync::{mpsc, oneshot};
 
     #[tokio::test]
     async fn a_held_port_is_named_with_the_systems_reason() {
@@ -925,5 +1281,159 @@ mod tests {
                 .topics()
                 .any(|topic| topic == &telemetry_topic.hash())
         );
+    }
+
+    #[test]
+    fn event_queue_enforces_byte_budget_and_sheds_telemetry_first() {
+        let queue = SwarmEventQueue::new(4, 100);
+        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
+
+        assert!(queue.push(FromSwarm::Discovered {
+            peer_id: peer,
+            remote_ip: "127.0.0.1".to_string(),
+            remote_tcp_port: 1234,
+        }));
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: TELEMETRY_TOPIC.to_string(),
+            data: vec![1u8; 60],
+        }));
+        // A 50-byte control message exceeds the 100-byte budget alongside the
+        // 60-byte telemetry frame, so the telemetry frame is shed while the
+        // Discovered event and new control message are preserved.
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: "global_events".to_string(),
+            data: vec![2u8; 50],
+        }));
+        // Another 60-byte telemetry message does not fit alongside the 50-byte
+        // control message and must be dropped instead of displacing control.
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: TELEMETRY_TOPIC.to_string(),
+            data: vec![3u8; 60],
+        }));
+
+        let mut rx = SwarmEventReceiver {
+            queue: Arc::clone(&queue),
+        };
+        let drained = rx.try_recv_many(10);
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(drained[0], FromSwarm::Discovered { .. }));
+        assert!(
+            matches!(&drained[1], FromSwarm::Message { topic, data, .. } if topic == "global_events" && data.len() == 50)
+        );
+    }
+
+    #[test]
+    fn event_queue_protects_election_messages_from_ordinary_control_eviction() {
+        let queue = SwarmEventQueue::new(3, 200);
+        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
+
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: ELECTION_TOPIC.to_string(),
+            data: vec![7_u8; 40],
+        }));
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: "global_events".to_string(),
+            data: vec![1_u8; 40],
+        }));
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: "global_events".to_string(),
+            data: vec![2_u8; 40],
+        }));
+        // Flood with ordinary control frames: older ordinary control frames
+        // may be shed, but the queued election vote must survive intact.
+        for i in 0..5_u8 {
+            assert!(queue.push(FromSwarm::Message {
+                from: peer,
+                topic: "commands".to_string(),
+                data: vec![i; 40],
+            }));
+        }
+
+        let mut rx = SwarmEventReceiver {
+            queue: Arc::clone(&queue),
+        };
+        let drained = rx.try_recv_many(10);
+        assert!(
+            drained
+                .iter()
+                .any(|ev| matches!(ev, FromSwarm::Message { topic, .. } if topic == ELECTION_TOPIC))
+        );
+    }
+
+    #[tokio::test]
+    async fn driver_handles_commands_when_receive_queue_is_saturated() {
+        let key_a = identity::Keypair::generate_ed25519();
+        let (to_a, from_client_a) = mpsc::channel(32);
+        let connected_a = Arc::new(AtomicUsize::new(0));
+        let (rx_a, handle_a) = create_swarm(key_a, from_client_a, Vec::new(), 0)
+            .expect("swarm a")
+            .spawn_with_peer_count(Arc::clone(&connected_a), 2, 128);
+
+        // Pre-saturate the consumer queue directly without ever calling recv().
+        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
+        for _ in 0..8 {
+            assert!(rx_a.queue.push(FromSwarm::Message {
+                from: peer,
+                topic: TELEMETRY_TOPIC.to_string(),
+                data: vec![0u8; 64],
+            }));
+        }
+
+        // Commands sent to the swarm must still complete promptly even while
+        // the inbound queue is completely full and unread.
+        let (addr_tx, addr_rx) = oneshot::channel();
+        to_a.send(ToSwarm::ListenAddresses {
+            result_sender: addr_tx,
+        })
+        .await
+        .expect("send listen_addresses");
+        let _addrs = tokio::time::timeout(Duration::from_secs(2), addr_rx)
+            .await
+            .expect("listen_addresses should not stall on saturated receive queue")
+            .expect("listen_addresses oneshot");
+
+        let (sub_tx, sub_rx) = oneshot::channel();
+        to_a.send(ToSwarm::Subscribe {
+            topic: "global_events".to_string(),
+            result_sender: sub_tx,
+        })
+        .await
+        .expect("send subscribe");
+        let sub_res = tokio::time::timeout(Duration::from_secs(2), sub_rx)
+            .await
+            .expect("subscribe should not stall on saturated receive queue")
+            .expect("subscribe oneshot")
+            .expect("subscribe ok");
+        assert!(sub_res);
+
+        drop(to_a);
+        drop(rx_a);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle_a).await;
+    }
+
+    #[tokio::test]
+    async fn aborting_driver_closes_queue_and_wakes_pending_recv() {
+        let key = identity::Keypair::generate_ed25519();
+        let (_to_swarm, from_client) = mpsc::channel(8);
+        let connected = Arc::new(AtomicUsize::new(0));
+        let (mut rx, handle) = create_swarm(key, from_client, Vec::new(), 0)
+            .expect("swarm")
+            .spawn_with_peer_count(connected, 8, 1024);
+
+        let waiter = tokio::spawn(async move { rx.recv().await });
+        tokio::task::yield_now().await;
+        handle.abort();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("pending recv should wake promptly when driver is aborted")
+            .expect("waiter task ok");
+        assert!(outcome.is_none());
     }
 }

@@ -276,6 +276,7 @@ from skulk.shared.types.worker.downloads import (
     DownloadOngoing,
     DownloadPending,
     DownloadProgress,
+    download_matches_shard,
 )
 from skulk.shared.types.worker.instances import (
     Instance,
@@ -915,8 +916,6 @@ def instances_wedged_by_download_failure(
         )
         if all_ready:
             continue
-        shards = list(instance.shard_assignments.runner_to_shard.values())
-        model_id = shards[0].model_card.model_id
         failed_nodes: set[NodeId] = set()
         cause = ""
         for node_id, runner_id in instance.shard_assignments.node_to_runner.items():
@@ -924,12 +923,11 @@ def instances_wedged_by_download_failure(
             # for this model on a donor node (from an earlier placement) must
             # not condemn a pooled instance that only needs the DRIVER's copy.
             shard = instance.shard_assignments.runner_to_shard.get(runner_id)
-            if isinstance(shard, RpcDonorShardMetadata):
+            if shard is None or isinstance(shard, RpcDonorShardMetadata):
                 continue
             for progress in state.downloads.get(node_id, []):
-                if (
-                    isinstance(progress, DownloadFailed)
-                    and progress.shard_metadata.model_card.model_id == model_id
+                if isinstance(progress, DownloadFailed) and download_matches_shard(
+                    progress, shard
                 ):
                     failed_nodes.add(node_id)
                     cause = progress.error_message
@@ -1049,7 +1047,10 @@ def _generation_instances(
 
 
 def video_generation_instances(
-    state: State, model_id: ModelId, mode: VideoMode, params: VideoGenerationTaskParams | None = None
+    state: State,
+    model_id: ModelId,
+    mode: VideoMode,
+    params: VideoGenerationTaskParams | None = None,
 ) -> list[InstanceId]:
     """Rank viable video placements for one generation mode.
 
@@ -1073,7 +1074,12 @@ def video_generation_instances(
         video = shard.model_card.video
         if video is None or mode not in video.modes:
             continue
-        if params is not None and not video_request_supported(shard.model_card, params, shard.resolved_backend, shard.resolved_engine_build):
+        if params is not None and not video_request_supported(
+            shard.model_card,
+            params,
+            shard.resolved_backend,
+            shard.resolved_engine_build,
+        ):
             continue
         statuses = [state.runners.get(runner) for runner in assignments.runner_to_shard]
         if any(
@@ -1091,11 +1097,19 @@ def video_generation_instances(
             and task.task_status in (TaskStatus.Pending, TaskStatus.Running)
             for task in state.tasks.values()
         )
-        ranked.append((not ready, active, str(instance.instance_id), instance.instance_id))
+        ranked.append(
+            (not ready, active, str(instance.instance_id), instance.instance_id)
+        )
     return [identifier for _, _, _, identifier in sorted(ranked)]
 
 
-def music_generation_instances(state: State, model_id: ModelId, pending_events: Sequence[Event] = (), *, node_resources: Mapping[NodeId, NodeResources] | None = None) -> list[InstanceId]:
+def music_generation_instances(
+    state: State,
+    model_id: ModelId,
+    pending_events: Sequence[Event] = (),
+    *,
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+) -> list[InstanceId]:
     """Rank healthy single-host music instances by readiness and active load."""
     ranked: list[tuple[bool, int, str, InstanceId]] = []
     for instance in state.instances.values():
@@ -1110,7 +1124,9 @@ def music_generation_instances(state: State, model_id: ModelId, pending_events: 
         if shard.model_card.music is None:
             continue
         native = shard.model_card.music.native
-        if native is not None and not _native_music_ready(state, instance, pending_events, node_resources or {}):
+        if native is not None and not _native_music_ready(
+            state, instance, pending_events, node_resources or {}
+        ):
             continue
         statuses = [state.runners.get(runner) for runner in assignments.runner_to_shard]
         if any(
@@ -1119,14 +1135,18 @@ def music_generation_instances(state: State, model_id: ModelId, pending_events: 
             for status in statuses
         ):
             continue
-        ready = all(isinstance(status, (RunnerReady, RunnerRunning)) for status in statuses)
+        ready = all(
+            isinstance(status, (RunnerReady, RunnerRunning)) for status in statuses
+        )
         active = sum(
             isinstance(task, (MusicGenerationTask, MusicEditingTask))
             and task.instance_id == instance.instance_id
             and task.task_status in (TaskStatus.Pending, TaskStatus.Running)
             for task in state.tasks.values()
         )
-        ranked.append((not ready, active, str(instance.instance_id), instance.instance_id))
+        ranked.append(
+            (not ready, active, str(instance.instance_id), instance.instance_id)
+        )
     return [identifier for _, _, _, identifier in sorted(ranked)]
 
 
@@ -1143,29 +1163,45 @@ def music_generation_events(
     the placed runner's current verified build and an unreserved model slot.
     """
     candidates = music_generation_instances(
-        state, ModelId(command.task_params.model), pending_events,
+        state,
+        ModelId(command.task_params.model),
+        pending_events,
         node_resources=node_resources,
     )
     identifier = TaskId()
-    result: list[Event] = [TaskCreated(
-        task_id=identifier,
-        task=MusicGenerationTask(
-            task_id=identifier, command_id=command.command_id,
-            owner_node=command.owner_node,
-            instance_id=candidates[0] if candidates else InstanceId(str(command.command_id)),
-            task_status=TaskStatus.Pending if candidates else TaskStatus.Failed,
-            task_params=command.task_params, trace_enabled=state.tracing_enabled,
-        ),
-    )]
+    result: list[Event] = [
+        TaskCreated(
+            task_id=identifier,
+            task=MusicGenerationTask(
+                task_id=identifier,
+                command_id=command.command_id,
+                owner_node=command.owner_node,
+                instance_id=candidates[0]
+                if candidates
+                else InstanceId(str(command.command_id)),
+                task_status=TaskStatus.Pending if candidates else TaskStatus.Failed,
+                task_params=command.task_params,
+                trace_enabled=state.tracing_enabled,
+            ),
+        )
+    ]
     if not candidates:
-        result.append(TaskFailed(
-            task_id=identifier, error_type="music_model_unavailable",
-            error_message=f"No healthy single-host music instance serves {command.task_params.model}",
-        ))
+        result.append(
+            TaskFailed(
+                task_id=identifier,
+                error_type="music_model_unavailable",
+                error_message=f"No healthy single-host music instance serves {command.task_params.model}",
+            )
+        )
     return result, identifier
 
 
-def _native_music_ready(state: State, instance: Instance, pending_events: Sequence[Event], node_resources: Mapping[NodeId, NodeResources]) -> bool:
+def _native_music_ready(
+    state: State,
+    instance: Instance,
+    pending_events: Sequence[Event],
+    node_resources: Mapping[NodeId, NodeResources],
+) -> bool:
     """Require current complete mounted native execution and serial admission.
 
     Library/package availability alone cannot create this readiness. The placed
@@ -1179,16 +1215,23 @@ def _native_music_ready(state: State, instance: Instance, pending_events: Sequen
     shard = assignments.runner_to_shard.get(runner)
     resources = node_resources.get(node)
     if (
-        shard is None or resources is None
+        shard is None
+        or resources is None
         or shard.model_card.model_id != assignments.model_id
-        or shard.model_card.music is None or shard.model_card.music.native is None
-        or shard.world_size != 1 or shard.device_rank != 0 or shard.start_layer != 0
-        or shard.end_layer != shard.model_card.n_layers or shard.n_layers != shard.model_card.n_layers
-        or shard.resolved_backend not in {"ace_step-cpu", "ace_step-metal", "ace_step-cuda", "ace_step-rocm"}
+        or shard.model_card.music is None
+        or shard.model_card.music.native is None
+        or shard.world_size != 1
+        or shard.device_rank != 0
+        or shard.start_layer != 0
+        or shard.end_layer != shard.model_card.n_layers
+        or shard.n_layers != shard.model_card.n_layers
+        or shard.resolved_backend
+        not in {"ace_step-cpu", "ace_step-metal", "ace_step-cuda", "ace_step-rocm"}
         or shard.resolved_engine_build is None
         or not shard.resolved_engine_build.startswith("ace_step@sha256:")
         or shard.resolved_backend not in resources.backends
-        or resources.engine_builds.get(shard.resolved_backend) != shard.resolved_engine_build
+        or resources.engine_builds.get(shard.resolved_backend)
+        != shard.resolved_engine_build
         or not isinstance(state.runners.get(runner), RunnerReady)
     ):
         return False
@@ -1203,44 +1246,78 @@ def _native_music_ready(state: State, instance: Instance, pending_events: Sequen
     )
 
 
-def music_editing_instances(state: State, params: MusicEditingTaskParams, pending_events: Sequence[Event] = (), *, node_resources: Mapping[NodeId, NodeResources]) -> list[InstanceId]:
+def music_editing_instances(
+    state: State,
+    params: MusicEditingTaskParams,
+    pending_events: Sequence[Event] = (),
+    *,
+    node_resources: Mapping[NodeId, NodeResources],
+) -> list[InstanceId]:
     """Select ready native models implementing this exact operation and part class."""
     eligible: list[InstanceId] = []
     for instance in state.instances.values():
-        if instance.shard_assignments.model_id != params.model or not _native_music_ready(state, instance, pending_events, node_resources):
+        if (
+            instance.shard_assignments.model_id != params.model
+            or not _native_music_ready(state, instance, pending_events, node_resources)
+        ):
             continue
         shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
         profile = shard.model_card.music
         native = profile.native if profile is not None else None
         if (
-            profile is None or native is None
+            profile is None
+            or native is None
             or ModelTask.MusicEditing not in shard.model_card.tasks
             or params.task not in native.editing_modes
-            or params.part_class is not None and params.part_class not in native.part_classes
+            or params.part_class is not None
+            and params.part_class not in native.part_classes
             or params.target_frames > profile.max_seconds * 48000
-            or profile.lyrics.value == "required" and params.lyrics == "[Instrumental]"
-            or profile.lyrics.value == "unsupported" and params.lyrics != "[Instrumental]"
+            or profile.lyrics.value == "required"
+            and params.lyrics == "[Instrumental]"
+            or profile.lyrics.value == "unsupported"
+            and params.lyrics != "[Instrumental]"
         ):
             continue
         eligible.append(instance.instance_id)
     return sorted(eligible, key=str)
 
 
-def music_editing_events(state: State, command: MusicEditing, pending_events: Sequence[Event] = (), *, node_resources: Mapping[NodeId, NodeResources]) -> tuple[list[Event], TaskId]:
+def music_editing_events(
+    state: State,
+    command: MusicEditing,
+    pending_events: Sequence[Event] = (),
+    *,
+    node_resources: Mapping[NodeId, NodeResources],
+) -> tuple[list[Event], TaskId]:
     """Reserve one ready native instance or emit a correlated terminal refusal."""
-    eligible = music_editing_instances(state, command.task_params, pending_events, node_resources=node_resources)
+    eligible = music_editing_instances(
+        state, command.task_params, pending_events, node_resources=node_resources
+    )
     identifier = TaskId()
-    result: list[Event] = [TaskCreated(task_id=identifier, task=MusicEditingTask(
-        task_id=identifier, command_id=command.command_id, owner_node=command.owner_node,
-        instance_id=eligible[0] if eligible else InstanceId(str(command.command_id)),
-        task_status=TaskStatus.Pending if eligible else TaskStatus.Failed,
-        task_params=command.task_params, trace_enabled=state.tracing_enabled,
-    ))]
+    result: list[Event] = [
+        TaskCreated(
+            task_id=identifier,
+            task=MusicEditingTask(
+                task_id=identifier,
+                command_id=command.command_id,
+                owner_node=command.owner_node,
+                instance_id=eligible[0]
+                if eligible
+                else InstanceId(str(command.command_id)),
+                task_status=TaskStatus.Pending if eligible else TaskStatus.Failed,
+                task_params=command.task_params,
+                trace_enabled=state.tracing_enabled,
+            ),
+        )
+    ]
     if not eligible:
-        result.append(TaskFailed(
-            task_id=identifier, error_type="music_edit_unavailable",
-            error_message="No idle ready native music instance serves this operation with the current verified engine build.",
-        ))
+        result.append(
+            TaskFailed(
+                task_id=identifier,
+                error_type="music_edit_unavailable",
+                error_message="No idle ready native music instance serves this operation with the current verified engine build.",
+            )
+        )
     return result, identifier
 
 
@@ -1281,9 +1358,8 @@ def separation_generation_instances(
             or shard.start_layer != 0
             or shard.end_layer != shard.model_card.n_layers
             or shard.n_layers != shard.model_card.n_layers
-            or shard.resolved_backend not in {
-                "demucs-cpu", "demucs-metal", "demucs-cuda", "demucs-rocm"
-            }
+            or shard.resolved_backend
+            not in {"demucs-cpu", "demucs-metal", "demucs-cuda", "demucs-rocm"}
             or shard.resolved_engine_build is None
             or shard.separation_policy is None
             or not isinstance(state.runners.get(runner_id), RunnerReady)
@@ -1303,28 +1379,36 @@ def separation_generation_events(
         state, ModelId(command.task_params.model), pending_events
     )
     identifier = TaskId()
-    result: list[Event] = [TaskCreated(
-        task_id=identifier,
-        task=AudioSeparationTask(
+    result: list[Event] = [
+        TaskCreated(
             task_id=identifier,
-            command_id=command.command_id,
-            owner_node=command.owner_node,
-            instance_id=eligible[0] if eligible else InstanceId(str(command.command_id)),
-            task_status=TaskStatus.Pending if eligible else TaskStatus.Failed,
-            task_params=command.task_params,
-            trace_enabled=state.tracing_enabled,
-        ),
-    )]
+            task=AudioSeparationTask(
+                task_id=identifier,
+                command_id=command.command_id,
+                owner_node=command.owner_node,
+                instance_id=eligible[0]
+                if eligible
+                else InstanceId(str(command.command_id)),
+                task_status=TaskStatus.Pending if eligible else TaskStatus.Failed,
+                task_params=command.task_params,
+                trace_enabled=state.tracing_enabled,
+            ),
+        )
+    ]
     if not eligible:
-        result.append(TaskFailed(
-            task_id=identifier,
-            error_type="audio_separation_unavailable",
-            error_message="No idle ready single-host source-separation instance serves the selected model",
-        ))
+        result.append(
+            TaskFailed(
+                task_id=identifier,
+                error_type="audio_separation_unavailable",
+                error_message="No idle ready single-host source-separation instance serves the selected model",
+            )
+        )
     return result, identifier
 
 
-def _image_generation_events(state: State, command: ImageGeneration) -> tuple[list[Event], TaskId]:
+def _image_generation_events(
+    state: State, command: ImageGeneration
+) -> tuple[list[Event], TaskId]:
     """Admit one image task or emit a correlated terminal failure without fallback."""
     eligible = image_generation_instances(state, ModelId(command.task_params.model))
     unavailable = False
@@ -1337,29 +1421,36 @@ def _image_generation_events(state: State, command: ImageGeneration) -> tuple[li
         selected = InstanceId(str(command.command_id))
         unavailable = True
     identifier = TaskId()
-    result: list[Event] = [TaskCreated(
-        task_id=identifier,
-        task=ImageGenerationTask(
+    result: list[Event] = [
+        TaskCreated(
             task_id=identifier,
-            command_id=command.command_id,
-            owner_node=command.owner_node,
-            instance_id=selected,
-            task_status=TaskStatus.Failed if unavailable else TaskStatus.Pending,
-            task_params=command.task_params,
-            trace_enabled=state.tracing_enabled,
-        ),
-    )]
+            task=ImageGenerationTask(
+                task_id=identifier,
+                command_id=command.command_id,
+                owner_node=command.owner_node,
+                instance_id=selected,
+                task_status=TaskStatus.Failed if unavailable else TaskStatus.Pending,
+                task_params=command.task_params,
+                trace_enabled=state.tracing_enabled,
+            ),
+        )
+    ]
     if unavailable:
-        result.append(TaskFailed(
-            task_id=identifier,
-            error_type="instance_unavailable",
-            error_message="Requested image-generation instance is unavailable or does not serve the requested model",
-        ))
+        result.append(
+            TaskFailed(
+                task_id=identifier,
+                error_type="instance_unavailable",
+                error_message="Requested image-generation instance is unavailable or does not serve the requested model",
+            )
+        )
     return result, identifier
 
 
 def ace_step_preparation_event(
-    state: State, command: PrepareAceStep, *, now_unix: float,
+    state: State,
+    command: PrepareAceStep,
+    *,
+    now_unix: float,
 ) -> AceStepPreparationRequested | AceStepPreparationCompleted:
     """Order one fixed package/device within the original mount deadline.
 
@@ -1372,7 +1463,10 @@ def ace_step_preparation_event(
         A bounded worker request, or a correlated actionable refusal. Queue time
         and later candidate attempts cannot renew the caller's original budget.
     """
-    package = next((item for item in ACE_STEP_PACKAGES if item.sha256 == command.package_sha256), None)
+    package = next(
+        (item for item in ACE_STEP_PACKAGES if item.sha256 == command.package_sha256),
+        None,
+    )
     error: str | None = None
     if command.target_node not in state.topology.list_nodes():
         error = "target worker is not a live cluster member"
@@ -1380,19 +1474,28 @@ def ace_step_preparation_event(
         error = "Native music mount preparation deadline expired"
     elif package is None or not (
         package.variant == command.device
-        or package.variant == "cpu" and command.device == "mps" and package.platform_tag.startswith("macosx_")
+        or package.variant == "cpu"
+        and command.device == "mps"
+        and package.platform_tag.startswith("macosx_")
     ):
         error = "No fixed native music package implements that digest/device"
     if error is not None:
         return AceStepPreparationCompleted(
-            request_id=command.command_id, target_node=command.target_node,
-            owner_node=command.owner_node, package_sha256=command.package_sha256,
-            device=command.device, success=False, error=error,
+            request_id=command.command_id,
+            target_node=command.target_node,
+            owner_node=command.owner_node,
+            package_sha256=command.package_sha256,
+            device=command.device,
+            success=False,
+            error=error,
         )
     return AceStepPreparationRequested(
-        request_id=command.command_id, target_node=command.target_node,
-        owner_node=command.owner_node, package_sha256=command.package_sha256,
-        device=command.device, expires_at=min(command.expires_at, now_unix + 30 * 60),
+        request_id=command.command_id,
+        target_node=command.target_node,
+        owner_node=command.owner_node,
+        package_sha256=command.package_sha256,
+        device=command.device,
+        expires_at=min(command.expires_at, now_unix + 30 * 60),
     )
 
 
@@ -1426,6 +1529,61 @@ def _order_text_cancellation(state: State, event: Event) -> Event | None:
     return TaskDeleted(task_id=event.task_id)
 
 
+class _CommandTaskMapping(dict[CommandId, TaskId]):
+    """Command-to-task dict with an O(1) reverse task-to-commands index."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._by_task: dict[TaskId, set[CommandId]] = {}
+
+    def __setitem__(self, key: CommandId, value: TaskId) -> None:
+        previous = self.get(key)
+        if previous is not None and previous != value:
+            prev_cmds = self._by_task.get(previous)
+            if prev_cmds is not None:
+                prev_cmds.discard(key)
+                if not prev_cmds:
+                    self._by_task.pop(previous, None)
+        super().__setitem__(key, value)
+        self._by_task.setdefault(value, set()).add(key)
+
+    def __delitem__(self, key: CommandId) -> None:
+        task_id = super().__getitem__(key)
+        super().__delitem__(key)
+        cmds = self._by_task.get(task_id)
+        if cmds is not None:
+            cmds.discard(key)
+            if not cmds:
+                self._by_task.pop(task_id, None)
+
+    def pop(self, key: CommandId, default: TaskId | None = None) -> TaskId | None:  # pyright: ignore[reportIncompatibleMethodOverride]
+        if key in self:
+            task_id = super().pop(key)
+            cmds = self._by_task.get(task_id)
+            if cmds is not None:
+                cmds.discard(key)
+                if not cmds:
+                    self._by_task.pop(task_id, None)
+            return task_id
+        return default
+
+    def clear(self) -> None:
+        super().clear()
+        self._by_task.clear()
+
+    def commands_for_task(self, task_id: TaskId) -> tuple[CommandId, ...]:
+        cmds = self._by_task.get(task_id)
+        return tuple(cmds) if cmds else ()
+
+    def pop_task(self, task_id: TaskId) -> tuple[CommandId, ...]:
+        cmds = self._by_task.pop(task_id, None)
+        if not cmds:
+            return ()
+        for command_id in cmds:
+            super().pop(command_id, None)
+        return tuple(cmds)
+
+
 class Master:
     def __init__(
         self,
@@ -1441,7 +1599,8 @@ class Master:
         download_command_sender: Sender[ForwarderDownloadCommand],
         receipt_sender: Sender[LocalEventReceipt] | None = None,
         receipt_receiver: Receiver[tuple[str | None, LocalEventReceipt]] | None = None,
-        local_event_consumed: Callable[[SystemId, int, int], Awaitable[None]] | None = None,
+        local_event_consumed: Callable[[SystemId, int, int], Awaitable[None]]
+        | None = None,
         snapshot_event_cadence: int = SNAPSHOT_EVENT_CADENCE,
         initial_state: State | None = None,
         telemetry_view: TelemetryView | None = None,
@@ -1651,7 +1810,9 @@ class Master:
         self._restart_recovery_fetcher = restart_recovery_fetcher
         # The Settings toggle ("Bring models back after a restart"). Off, a
         # restore still carries steward history but requests no placements.
-        self._restart_recovery_restores_placements = restart_recovery_restores_placements
+        self._restart_recovery_restores_placements = (
+            restart_recovery_restores_placements
+        )
         # The node sets this after construction for its first master, which
         # is built before the node that owns the store client exists.
         self.refresh_store_cards = refresh_store_cards
@@ -1660,13 +1821,23 @@ class Master:
         # node's record, then updated when the chosen record or the
         # reconciliation with running instances changes it.
         self._restart_recovery_announced: int | None = (
-            (len(self._restart_recovery_remaining) if restart_recovery_restores_placements else 0)
+            (
+                len(self._restart_recovery_remaining)
+                if restart_recovery_restores_placements
+                else 0
+            )
             if cold_start
-            else (initial_state.restart_recovery_placements if initial_state is not None else None)
+            else (
+                initial_state.restart_recovery_placements
+                if initial_state is not None
+                else None
+            )
         )
         # The settled plan, replicated so a promoted master finishes it.
         self._restart_recovery_announced_intents: tuple[PlacementIntent, ...] | None = (
-            initial_state.restart_recovery_intents if initial_state is not None else None
+            initial_state.restart_recovery_intents
+            if initial_state is not None
+            else None
         )
         # A master promoted after its predecessor settled the plan finishes
         # that plan: the record it came from may have left with that node.
@@ -1682,7 +1853,9 @@ class Master:
         self._restart_recovery_unfetchable: set[NodeId] = set()
         # Every peer seen while recovering, with its install ID once known.
         self._restart_recovery_observed: dict[NodeId, UUID | None] = {}
-        self._restart_recovery_fetched: tuple[NodeId, datetime, ClusterIntentRecord] | None = None
+        self._restart_recovery_fetched: (
+            tuple[NodeId, datetime, ClusterIntentRecord] | None
+        ) = None
         self._restart_recovery_reconciled = False
         self._restart_recovery_accounted_instances: set[InstanceId] = set()
         # A machine that restarts on its own returns under a new node ID after
@@ -1754,7 +1927,7 @@ class Master:
         )
         self._started_monotonic = time.monotonic()
         self._tg: TaskGroup = TaskGroup()
-        self.command_task_mapping: dict[CommandId, TaskId] = {}
+        self.command_task_mapping: _CommandTaskMapping = _CommandTaskMapping()
         self._realtime_instance_by_command: dict[CommandId, InstanceId] = {}
         self.command_receiver = command_receiver
         self.local_event_receiver = local_event_receiver
@@ -1911,7 +2084,9 @@ class Master:
         self.state = apply(self.state, indexed)
         self._record_runner_loaded_transitions(before)
         if isinstance(indexed.event, InstanceCreated):
-            self._pending_instance_reservations.pop(indexed.event.instance.instance_id, None)
+            self._pending_instance_reservations.pop(
+                indexed.event.instance.instance_id, None
+            )
         elif isinstance(indexed.event, InstanceDeleted):
             self._pending_instance_reservations.pop(indexed.event.instance_id, None)
         if isinstance(indexed.event, TaskCreated):
@@ -1940,15 +2115,26 @@ class Master:
             result = indexed.event
             resources = result.resources
             package = next(
-                (package for package in ACE_STEP_PACKAGES
-                 if package.sha256 == result.package_sha256), None
+                (
+                    package
+                    for package in ACE_STEP_PACKAGES
+                    if package.sha256 == result.package_sha256
+                ),
+                None,
             )
-            backend = "ace_step-metal" if result.device == "mps" else f"ace_step-{result.device}"
+            backend = (
+                "ace_step-metal"
+                if result.device == "mps"
+                else f"ace_step-{result.device}"
+            )
             if (
-                result.success and resources is not None and package is not None
+                result.success
+                and resources is not None
+                and package is not None
                 and (
                     package.variant == result.device
-                    or package.variant == "cpu" and result.device == "mps"
+                    or package.variant == "cpu"
+                    and result.device == "mps"
                     and package.platform_tag.startswith("macosx_")
                 )
                 and result.target_node in self.state.topology.list_nodes()
@@ -1973,8 +2159,7 @@ class Master:
         ):
             return
         if not any(
-            backend.startswith("audio_cpp-")
-            and backend in resources.engine_builds
+            backend.startswith("audio_cpp-") and backend in resources.engine_builds
             for backend in resources.backends
         ):
             return
@@ -2016,8 +2201,10 @@ class Master:
                 "Prepared engine resources require one single-host media node"
             )
         prefix = (
-            "demucs-" if ModelTask.AudioSeparation in card.tasks
-            else "ace_step-" if card.music is not None and card.music.native is not None
+            "demucs-"
+            if ModelTask.AudioSeparation in card.tasks
+            else "ace_step-"
+            if card.music is not None and card.music.native is not None
             else "audio_cpp-"
         )
         node_id, resources = next(iter(prepared.items()))
@@ -2103,7 +2290,8 @@ class Master:
         )
 
     def _place_requested_instance(
-        self, command: PlaceInstance,
+        self,
+        command: PlaceInstance,
     ) -> dict[InstanceId, Instance]:
         """Place one quick command using its prepared music snapshot if present."""
 
@@ -2138,7 +2326,9 @@ class Master:
             model_engine_options=getattr(self, "_model_engine_options", {}),
             engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
-            native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
+            native_music_commitments=self._native_music_placement_commitments(
+                command, self.state.instances
+            ),
             package_needs=self.state.engine_package_needs,
             shared_gpu_memory=self._shared_gpu_memory_for_placement(
                 credited_memory,
@@ -2149,7 +2339,8 @@ class Master:
         )
 
     def _create_requested_instance(
-        self, command: CreateInstance,
+        self,
+        command: CreateInstance,
     ) -> Mapping[InstanceId, Instance]:
         """Validate one exact placement with its prepared music snapshot."""
 
@@ -2175,7 +2366,9 @@ class Master:
                 model_engine_options=getattr(self, "_model_engine_options", {}),
                 engine_package_pins=self._effective_engine_package_pins(),
                 node_resources=resources,
-                native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
+                native_music_commitments=self._native_music_placement_commitments(
+                    command, self.state.instances
+                ),
                 package_needs=self.state.engine_package_needs,
                 shared_gpu_memory=self._shared_gpu_memory_for_placement(
                     credited_memory,
@@ -2339,8 +2532,7 @@ class Master:
         expired = [
             key
             for key, (_, deadline) in pending_mutations.items()
-            if deadline <= now
-            or key[0] not in self.state.topology.list_nodes()
+            if deadline <= now or key[0] not in self.state.topology.list_nodes()
         ]
         for key in expired:
             pending_mutations.pop(key, None)
@@ -2362,9 +2554,7 @@ class Master:
         now = time.time()
         pins, pending_mutations, _ = self._ensure_pin_tracking()
         self._expire_pending_pin_mutations(now)
-        current = engine_package_pin(
-            pins, target_node, engine_id, lane
-        )
+        current = engine_package_pin(pins, target_node, engine_id, lane)
         cur_rev = 0 if current is None else current.revision
         cur_pin = None if current is None else current.pinned_build
         slot = engine_pin_slot(engine_id, lane)
@@ -2375,11 +2565,7 @@ class Master:
                 return None, "pin_revision_conflict"
             if (target_node, slot) in pending_mutations:
                 return None, "pin_operation_in_progress"
-            if (
-                current is None
-                and pin_record_count(pins)
-                >= MAX_ENGINE_PACKAGE_PINS
-            ):
+            if current is None and pin_record_count(pins) >= MAX_ENGINE_PACKAGE_PINS:
                 return None, "pin_limit_reached"
             pending_mutations[(target_node, slot)] = (
                 request_id,
@@ -2417,9 +2603,7 @@ class Master:
             pending_mutations.pop((target_node, slot), None)
         if not succeeded or pin_action == "keep":
             return
-        current = engine_package_pin(
-            pins, target_node, engine_id, lane
-        )
+        current = engine_package_pin(pins, target_node, engine_id, lane)
         cur_rev = 0 if current is None else current.revision
         if expected_pin_revision is not None and cur_rev != expected_pin_revision:
             return
@@ -2436,9 +2620,7 @@ class Master:
             revision=cur_rev + 1,
             pinned_build=new_build,
         )
-        self._engine_package_pins = put_engine_package_pin(
-            pins, pin
-        )
+        self._engine_package_pins = put_engine_package_pin(pins, pin)
         pending_events.append(
             EnginePackagePinSet(pin=pin, mutation_command_id=request_id)
         )
@@ -2489,11 +2671,7 @@ class Master:
                 current_revision=cur_rev,
                 current_pinned_build=cur_build,
             )
-        if (
-            current is None
-            and pin_record_count(pins)
-            >= MAX_ENGINE_PACKAGE_PINS
-        ):
+        if current is None and pin_record_count(pins) >= MAX_ENGINE_PACKAGE_PINS:
             return EnginePackagePinRefused(
                 mutation_command_id=command.command_id,
                 node_id=command.node_id,
@@ -2511,9 +2689,7 @@ class Master:
             revision=cur_rev + 1,
             pinned_build=command.pinned_build,
         )
-        self._engine_package_pins = put_engine_package_pin(
-            pins, pin
-        )
+        self._engine_package_pins = put_engine_package_pin(pins, pin)
         return EnginePackagePinSet(
             pin=pin,
             mutation_command_id=command.command_id,
@@ -2818,6 +2994,13 @@ class Master:
             return None
         existing = self._ordered_model_card(model_id)
         if (
+            command.require_absent_or_identical
+            and existing is not None
+            and not same_authorized_model_card(existing, command.model_card)
+        ):
+            logger.warning(f"Rejected conflicting exact-copy card for {model_id}")
+            return None
+        if (
             command.requires_qualification_ownership
             and existing is not None
             and not existing.qualification_only
@@ -2886,7 +3069,9 @@ class Master:
                 "truth and retry."
             )
 
-    def _placement_card_is_ordered(self, command: PlaceInstance | CreateInstance) -> bool:
+    def _placement_card_is_ordered(
+        self, command: PlaceInstance | CreateInstance
+    ) -> bool:
         """Whether a placement's card is the one this master would place with."""
         if isinstance(command, PlaceInstance):
             ordered_card = self._ordered_placement_model_card(
@@ -3003,10 +3188,14 @@ class Master:
     async def _queue_control_event(self, event: Event) -> None:
         """Reserve placement and serial native work before the indexed echo returns."""
         if isinstance(event, InstanceCreated):
-            self._pending_instance_reservations[event.instance.instance_id] = event.instance
+            self._pending_instance_reservations[event.instance.instance_id] = (
+                event.instance
+            )
         if (
             isinstance(event, TaskCreated)
-            and isinstance(event.task, (AudioSeparationTask, MusicEditingTask, MusicGenerationTask))
+            and isinstance(
+                event.task, (AudioSeparationTask, MusicEditingTask, MusicGenerationTask)
+            )
             and event.task.task_status in (TaskStatus.Pending, TaskStatus.Running)
         ):
             self._pending_native_audio_reservations[event.task_id] = event
@@ -3042,9 +3231,14 @@ class Master:
         cards = (
             (command.model_card,)
             if isinstance(command, PlaceInstance)
-            else tuple(shard.model_card for shard in command.instance.shard_assignments.runner_to_shard.values())
+            else tuple(
+                shard.model_card
+                for shard in command.instance.shard_assignments.runner_to_shard.values()
+            )
         )
-        if not any(card.music is not None and card.music.native is not None for card in cards):
+        if not any(
+            card.music is not None and card.music.native is not None for card in cards
+        ):
             return None
         return self._placement_reservations(instances)
 
@@ -3114,7 +3308,8 @@ class Master:
         """
         resources = (
             self._telemetry_view.node_resources
-            if node_resources is None else node_resources
+            if node_resources is None
+            else node_resources
         )
         unified_nodes = unified_memory_gpu_node_ids(
             self._telemetry_view.node_system,
@@ -3189,7 +3384,9 @@ class Master:
         base_memory = self._telemetry_view.node_memory
         if not credit:
             return self._reserved_placement_inputs(
-                base_memory, placements, node_resources,
+                base_memory,
+                placements,
+                node_resources,
             )
         # Credit the freed bytes onto each node's ram_available, clamped to
         # ram_total so credited availability never exceeds capacity (telemetry
@@ -3217,7 +3414,9 @@ class Master:
         # GTT ceiling, so the credited VRAM is naturally capped and can never
         # exceed the ceiling or total VRAM.
         return self._reserved_placement_inputs(
-            memory, placements, node_resources,
+            memory,
+            placements,
+            node_resources,
         )
 
     def _place_for_steward_action(
@@ -3262,7 +3461,9 @@ class Master:
             model_engine_options=getattr(self, "_model_engine_options", {}),
             engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
-            native_music_commitments=self._native_music_placement_commitments(command, current_instances),
+            native_music_commitments=self._native_music_placement_commitments(
+                command, current_instances
+            ),
             package_needs=self.state.engine_package_needs,
             shared_gpu_memory=self._shared_gpu_memory_for_placement(
                 credited_memory,
@@ -3363,9 +3564,7 @@ class Master:
             if proposal.status in {"approved", "dispatched"}
             and isinstance(proposal.action, StewardRestartInstanceAction)
         }
-        self._steward_restart_teardown_issued.intersection_update(
-            active_restart_ids
-        )
+        self._steward_restart_teardown_issued.intersection_update(active_restart_ids)
         dispatched_ids = {
             proposal.proposal_id
             for proposal in self._ordered_steward_proposals.values()
@@ -3618,7 +3817,9 @@ class Master:
                 break
             assert source.advert is not None
             fetched = await self._restart_recovery_fetcher(
-                source.node_id, source.advert, self.state.node_network.get(source.node_id)
+                source.node_id,
+                source.advert,
+                self.state.node_network.get(source.node_id),
             )
             if fetched is None:
                 logger.warning(
@@ -3631,7 +3832,11 @@ class Master:
                 if still_waiting():
                     return []
                 continue
-            self._restart_recovery_fetched = (source.node_id, source.written_at, fetched)
+            self._restart_recovery_fetched = (
+                source.node_id,
+                source.written_at,
+                fetched,
+            )
             chosen, source_label = fetched, f"node {source.node_id}"
             break
         if chosen is not None and not waited_out:
@@ -3674,7 +3879,9 @@ class Master:
     ) -> list[Event]:
         """Adopt a fresher record's proposal history, all of it terminal."""
         events: list[Event] = []
-        for proposal_id, proposal in restored_steward_proposals(record, now=now).items():
+        for proposal_id, proposal in restored_steward_proposals(
+            record, now=now
+        ).items():
             if self._ordered_steward_proposals.get(proposal_id) == proposal:
                 continue
             self._ordered_steward_proposals[proposal_id] = proposal
@@ -3752,6 +3959,7 @@ class Master:
             command = PlaceInstance(
                 model_card=card,
                 sharding=intent.sharding,
+                require_sovereign_copy=intent.require_sovereign_copy,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 excluded_nodes=sorted(excluded),
@@ -3785,9 +3993,7 @@ class Master:
                 events.append(restore_failure_event(intent, str(error), now=now))
                 self._finish_restored_intent()
                 continue
-            events.extend(
-                get_transition_events(current, placement, self.state.tasks)
-            )
+            events.extend(get_transition_events(current, placement, self.state.tasks))
             self._restart_recovery_accounted_instances.update(
                 identifier for identifier in placement if identifier not in current
             )
@@ -3816,9 +4022,7 @@ class Master:
         others = connected_node_ids - preferred
         if preferred and others and len(preferred) >= command.min_nodes:
             narrowed = command.model_copy(
-                update={
-                    "excluded_nodes": sorted({*command.excluded_nodes, *others})
-                }
+                update={"excluded_nodes": sorted({*command.excluded_nodes, *others})}
             )
             try:
                 # The steward helper is the generic "place against this
@@ -3961,9 +4165,7 @@ class Master:
                 self._departure_returned_at.pop(entry.instance_id, None)
                 kept.append(entry)
                 continue
-            returned_at = self._departure_returned_at.setdefault(
-                entry.instance_id, now
-            )
+            returned_at = self._departure_returned_at.setdefault(entry.instance_id, now)
             card = self._ordered_placement_model_card(intent.model_id)
             if card is None:
                 events.append(
@@ -3976,15 +4178,14 @@ class Master:
             command = PlaceInstance(
                 model_card=card,
                 sharding=intent.sharding,
+                require_sovereign_copy=intent.require_sovereign_copy,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 # Only the machines it ran on are searched: every other node
                 # in the topology is left out, a node being timed out too,
                 # which stays in the topology until its timeout is applied.
                 # The instance records only the exclusions a person made.
-                excluded_nodes=sorted(
-                    {*excluded, *(connected_node_ids - preferred)}
-                ),
+                excluded_nodes=sorted({*excluded, *(connected_node_ids - preferred)}),
                 excluded_install_ids=sorted(intent.excluded_install_ids),
                 requested_context_tokens=intent.requested_context_tokens,
                 engine_order=list(entry.engine_order) or None,
@@ -4014,9 +4215,7 @@ class Master:
             logger.warning(
                 f"Placing {intent.model_id} again: the machine it ran on is back"
             )
-            events.extend(
-                get_transition_events(surviving, placement, self.state.tasks)
-            )
+            events.extend(get_transition_events(surviving, placement, self.state.tasks))
             surviving = dict(placement)
             kept = with_one_more_copy(kept, copy_key(intent))
             waiting = with_one_more_copy(waiting, copy_key(intent))
@@ -4028,9 +4227,7 @@ class Master:
             if instance_id in kept_ids
         }
         if self._departed_placements != before:
-            events.append(
-                DepartedPlacementsChanged(departed=self._departed_placements)
-            )
+            events.append(DepartedPlacementsChanged(departed=self._departed_placements))
         return events
 
     def _node_install_ids(self) -> dict[NodeId, UUID]:
@@ -4112,10 +4309,7 @@ class Master:
             ):
                 continue
             replicated_proposal = self.state.steward_action_proposals.get(proposal_id)
-            if (
-                replicated_proposal is None
-                or replicated_proposal.status != "approved"
-            ):
+            if replicated_proposal is None or replicated_proposal.status != "approved":
                 continue
             decided_at = proposal.decided_at
             if decided_at is None:
@@ -4197,9 +4391,7 @@ class Master:
                     delete_command = DeleteInstance(
                         instance_id=current_instance.instance_id
                     )
-                    after_delete = delete_instance(
-                        delete_command, self.state.instances
-                    )
+                    after_delete = delete_instance(delete_command, self.state.instances)
                     self._steward_restart_teardown_issued.add(proposal_id)
                     for cancel_command in cancel_unnecessary_downloads(
                         after_delete, self._effective_downloads()
@@ -4309,7 +4501,10 @@ class Master:
                 proposal.status != "dispatched"
                 or proposal.command_id is None
                 or (
-                    (dispatch_started_at := proposal.dispatched_at or proposal.decided_at)
+                    (
+                        dispatch_started_at := proposal.dispatched_at
+                        or proposal.decided_at
+                    )
                     is None
                 )
                 or now > dispatch_started_at + timedelta(minutes=5)
@@ -4358,7 +4553,9 @@ class Master:
                     ordered_instances = dict(self.state.instances)
                     for reservation in self._steward_reserved_placements.values():
                         ordered_instances.update(reservation)
-                    placement = self._place_for_steward_action(command, ordered_instances)
+                    placement = self._place_for_steward_action(
+                        command, ordered_instances
+                    )
                     self._steward_reserved_placements[proposal_id] = {
                         instance_id: instance
                         for instance_id, instance in placement.items()
@@ -4370,9 +4567,7 @@ class Master:
                         )
                     )
                 elif isinstance(action, StewardCancelDownloadAction):
-                    node_downloads = self._effective_downloads().get(
-                        action.node_id, ()
-                    )
+                    node_downloads = self._effective_downloads().get(action.node_id, ())
                     active_download = any(
                         isinstance(progress, (DownloadPending, DownloadOngoing))
                         and progress.shard_metadata.model_card.model_id
@@ -4568,10 +4763,7 @@ class Master:
             ):
                 continue
             replicated_proposal = self.state.steward_action_proposals.get(proposal_id)
-            if (
-                replicated_proposal is None
-                or replicated_proposal.status != "approved"
-            ):
+            if replicated_proposal is None or replicated_proposal.status != "approved":
                 # The local proposal map is updated before its event is indexed.
                 # Only arm the cancellation after approval is recoverable from
                 # replicated state, including across master promotion.
@@ -4653,8 +4845,15 @@ class Master:
                 tg.start_soon(self._event_processor)
                 tg.start_soon(self._command_processor)
                 tg.start_soon(self._state_sync_processor)
-                if self._local_receipt_sender is not None and self._local_receipt_receiver is not None:
-                    tg.start_soon(self._local_receipt_processor, self._local_receipt_sender, self._local_receipt_receiver)
+                if (
+                    self._local_receipt_sender is not None
+                    and self._local_receipt_receiver is not None
+                ):
+                    tg.start_soon(
+                        self._local_receipt_processor,
+                        self._local_receipt_sender,
+                        self._local_receipt_receiver,
+                    )
                 tg.start_soon(self._plan)
         finally:
             await self._persist_snapshot(force=True)
@@ -4737,7 +4936,11 @@ class Master:
                                     )
                                 )
                         case PrepareAceStep():
-                            generated_events.append(ace_step_preparation_event(self.state, command, now_unix=time.time()))
+                            generated_events.append(
+                                ace_step_preparation_event(
+                                    self.state, command, now_unix=time.time()
+                                )
+                            )
                         case TextGeneration():
                             eligible = text_generation_instances(
                                 self.state,
@@ -4889,16 +5092,24 @@ class Master:
                             self.command_task_mapping[command.command_id] = task_id
                         case MusicEditing():
                             admitted, task_id = music_editing_events(
-                                self.state, command,
-                                (*self._pending_native_audio_reservations.values(), *generated_events),
+                                self.state,
+                                command,
+                                (
+                                    *self._pending_native_audio_reservations.values(),
+                                    *generated_events,
+                                ),
                                 node_resources=self._telemetry_view.node_resources,
                             )
                             generated_events.extend(admitted)
                             self.command_task_mapping[command.command_id] = task_id
                         case MusicGeneration():
                             admitted, task_id = music_generation_events(
-                                self.state, command,
-                                (*self._pending_native_audio_reservations.values(), *generated_events),
+                                self.state,
+                                command,
+                                (
+                                    *self._pending_native_audio_reservations.values(),
+                                    *generated_events,
+                                ),
                                 node_resources=self._telemetry_view.node_resources,
                             )
                             generated_events.extend(admitted)
@@ -6150,9 +6361,7 @@ class Master:
             final_placement, self._effective_downloads()
         ):
             await self.download_command_sender.send(
-                ForwarderDownloadCommand(
-                    origin=self._system_id, command=cancel_command
-                )
+                ForwarderDownloadCommand(origin=self._system_id, command=cancel_command)
             )
         return events
 
@@ -6235,7 +6444,9 @@ class Master:
                     model_engine_options=getattr(self, "_model_engine_options", {}),
                     engine_package_pins=self._effective_engine_package_pins(),
                     served_context_default=self._served_context_default(),
-                    native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
+                    native_music_commitments=self._native_music_placement_commitments(
+                        replace_command, after_delete
+                    ),
                     package_needs=self.state.engine_package_needs,
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         repair_memory,
@@ -6494,7 +6705,9 @@ class Master:
             model_engine_options=getattr(self, "_model_engine_options", {}),
             engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
-            native_music_commitments=self._native_music_placement_commitments(command, current_instances),
+            native_music_commitments=self._native_music_placement_commitments(
+                command, current_instances
+            ),
             package_needs=self.state.engine_package_needs,
             shared_gpu_memory=self._shared_gpu_memory_for_placement(
                 placement_memory,
@@ -6847,24 +7060,23 @@ class Master:
                     if event is None:
                         continue
                     if isinstance(event, TaskDeleted):
-                        for command_id, task_id in list(
-                            self.command_task_mapping.items()
+                        for command_id in self.command_task_mapping.pop_task(
+                            event.task_id
                         ):
-                            if task_id == event.task_id:
-                                self.command_task_mapping.pop(command_id, None)
-                                self._realtime_instance_by_command.pop(command_id, None)
+                            self._realtime_instance_by_command.pop(command_id, None)
 
                     if isinstance(event, TaskFailed) or (
                         isinstance(event, TaskStatusUpdated)
                         and event.task_status
                         not in (TaskStatus.Pending, TaskStatus.Running)
                     ):
-                        for command_id, task_id in self.command_task_mapping.items():
-                            if task_id == event.task_id:
-                                # Terminal task state is authoritative even if
-                                # the owning API disappears before TaskFinished.
-                                # Preserve command mapping for eventual deletion.
-                                self._realtime_instance_by_command.pop(command_id, None)
+                        for command_id in self.command_task_mapping.commands_for_task(
+                            event.task_id
+                        ):
+                            # Terminal task state is authoritative even if
+                            # the owning API disappears before TaskFinished.
+                            # Preserve command mapping for eventual deletion.
+                            self._realtime_instance_by_command.pop(command_id, None)
 
                     # Refuse to index task-lifecycle events that are state
                     # no-ops (the task is already gone). Without this cap a
@@ -6888,7 +7100,9 @@ class Master:
                         )
                         continue
 
-                    logger.debug(f"Master indexing event: {str(event)[:100]}")
+                    logger.opt(lazy=True).debug(
+                        "Master indexing event: {}", lambda _e=event: str(_e)[:100]
+                    )
                     indexed = IndexedEvent(event=event, idx=len(self._event_log))
                     self._apply_indexed_event(indexed)
 
@@ -6900,9 +7114,7 @@ class Master:
                     await self._send_event(indexed)
                     await self._persist_snapshot()
                     while self._pending_pin_events:
-                        await self._queue_control_event(
-                            self._pending_pin_events.pop(0)
-                        )
+                        await self._queue_control_event(self._pending_pin_events.pop(0))
 
                 # drain() advances ordering before its events have been applied.
                 # Publish consumption only after the entire batch has completed,
@@ -6923,7 +7135,8 @@ class Master:
                             )
 
     async def _local_receipt_processor(
-        self, sender: Sender[LocalEventReceipt],
+        self,
+        sender: Sender[LocalEventReceipt],
         receiver: Receiver[tuple[str | None, LocalEventReceipt]],
     ) -> None:
         """Answer bounded retry probes without indexing stale task updates.
@@ -6946,11 +7159,16 @@ class Master:
                 consumed = self._consumed_local_indices.get(request.source, -1)
                 if consumed < 0:
                     continue
-                await sender.send(LocalEventReceipt(
-                    kind="response", requester=request.requester,
-                    source=request.source, session_id=self.session_id,
-                    through_idx=consumed, next_global_idx=len(self._event_log),
-                ))
+                await sender.send(
+                    LocalEventReceipt(
+                        kind="response",
+                        requester=request.requester,
+                        source=request.source,
+                        session_id=self.session_id,
+                        through_idx=consumed,
+                        next_global_idx=len(self._event_log),
+                    )
+                )
 
     def _schedule_event_log_replay(self, since_idx: int) -> None:
         """Coalesce replay requests onto one paced background worker."""

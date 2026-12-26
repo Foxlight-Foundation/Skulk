@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { copyToClipboard } from '../../utils/clipboard';
 import styled, { css, keyframes, useTheme } from 'styled-components';
 import { FiChevronDown, FiVolume2, FiVolumeX } from 'react-icons/fi';
@@ -23,6 +23,7 @@ export interface ChatMessagesProps {
   onDelete?: (messageId: string) => void;
   onEdit?: (messageId: string, content: string) => void;
   onRegenerate?: () => void;
+  onContinue?: () => void;
   onRegenerateFromToken?: (tokenIndex: number) => void;
   /** Whether assistant messages can be sent to a mounted TTS model. */
   isSpeechPlaybackAvailable?: boolean;
@@ -292,6 +293,33 @@ const AttachFile = styled.span`
   color: ${({ theme }) => theme.colors.subtleText};
 `;
 
+const ErrorNotice = styled.div`
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-radius: ${({ theme }) => theme.radii.sm};
+  background: ${({ theme }) => theme.colors.errorBg};
+  color: ${({ theme }) => theme.colors.errorText};
+  font-family: ${({ theme }) => theme.fonts.body};
+  font-size: ${({ theme }) => theme.fontSizes.sm};
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+`;
+
+const TruncationNotice = styled.div`
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-radius: ${({ theme }) => theme.radii.sm};
+  border: 1px solid ${({ theme }) => theme.colors.goldDim};
+  background: ${({ theme }) => theme.colors.goldBg};
+  color: ${({ theme }) => theme.colors.accentText};
+  font-family: ${({ theme }) => theme.fonts.mono};
+  font-size: ${({ theme }) => theme.fontSizes.label};
+`;
+
 const ScrollBtn = styled.button`
   all: unset;
   cursor: pointer;
@@ -329,6 +357,7 @@ export function ChatMessages({
   onDelete,
   onEdit,
   onRegenerate,
+  onContinue,
   onRegenerateFromToken,
   isSpeechPlaybackAvailable = false,
   speakingMessageId = null,
@@ -457,27 +486,14 @@ export function ChatMessages({
     });
   }, []);
 
-  const isLastAssistant = (i: number) =>
-    messages[i].role === 'assistant' && !messages.slice(i + 1).some((m) => m.role === 'assistant');
-
-  if (messages.length === 0 && !streamingContent) {
-    return (
-      <Container ref={containerRef} className={className}>
-        <EmptyState>
-          <div style={{ position: 'relative', width: 80, height: 80 }}>
-            <Circle $size={80} $opacity={0.35} />
-            <Circle $size={56} $opacity={0.25} style={{ top: 12, left: 12 }} />
-            <Circle $size={32} $opacity={0.18} style={{ top: 24, left: 24 }} />
-          </div>
-          {t('chat.messages.empty', 'Awaiting Input')}
-        </EmptyState>
-      </Container>
+  const renderedHistory = useMemo(() => {
+    const lastAssistantIdx = messages.reduce(
+      (last, m, idx) => (m.role === 'assistant' ? idx : last),
+      -1,
     );
-  }
-
-  return (
-    <Container ref={containerRef} className={className}>
-      {messages.map((msg, i) => (
+    return messages.map((msg, i) => {
+      const isLast = i === lastAssistantIdx;
+      return (
         <MessageCard
           key={msg.id}
           $role={msg.role}
@@ -573,7 +589,7 @@ export function ChatMessages({
               )}
 
               {/* Prefill progress */}
-              {isLoading && isLastAssistant(i) && !msg.content && prefillProgress && (
+              {isLoading && isLast && !msg.content && prefillProgress && (
                 <PrefillProgressBar progress={prefillProgress} />
               )}
 
@@ -595,7 +611,18 @@ export function ChatMessages({
               {msg.role === 'assistant' ? (
                 <div data-testid="assistant-response-content">
                   {msg.content && <MarkdownContent content={msg.content} />}
-                  {isLoading && isLastAssistant(i) && <Cursor />}
+                  {isLoading && isLast && <Cursor />}
+                  {msg.finishReason === 'length' && (
+                    <TruncationNotice role="status" data-testid="output-length-limit-notice">
+                      <span>{t('chat.messages.lengthLimitReached', 'Output stopped at the token limit.')}</span>
+                      {isLast && !isLoading && onContinue && (
+                        <Button variant="outline" size="sm" onClick={onContinue}>
+                          {t('chat.messages.continue', 'Continue')}
+                        </Button>
+                      )}
+                    </TruncationNotice>
+                  )}
+                  {msg.errorMessage && <ErrorNotice role="status" data-testid="reply-error">{msg.errorMessage}</ErrorNotice>}
                 </div>
               ) : (
                 <UserContent>{msg.content}</UserContent>
@@ -612,7 +639,7 @@ export function ChatMessages({
 
               {/* Action buttons */}
               <Actions>
-                <Button variant="ghost" size="sm" onClick={() => copyMessage(msg.id, msg.content)}>
+                <Button variant="ghost" size="sm" onClick={() => copyMessage(msg.id, msg.content || msg.errorMessage || '')}>
                   {copiedId === msg.id ? '✓' : t('common.copy', 'Copy')}
                 </Button>
                 {msg.role === 'assistant' && msg.tokens && (
@@ -656,7 +683,7 @@ export function ChatMessages({
                     {t('common.edit', 'Edit')}
                   </Button>
                 )}
-                {msg.role === 'assistant' && isLastAssistant(i) && !isLoading && onRegenerate && (
+                {msg.role === 'assistant' && isLast && !isLoading && onRegenerate && (
                   <Button variant="ghost" size="sm" onClick={onRegenerate}>
                     {t('chat.messages.regenerate', 'Regenerate')}
                   </Button>
@@ -670,7 +697,54 @@ export function ChatMessages({
             </>
           )}
         </MessageCard>
-      ))}
+      );
+    });
+  }, [
+    messages,
+    theme.colors.gold,
+    theme.colors.textSecondary,
+    editingId,
+    editContent,
+    deleteConfirmId,
+    expandedThinking,
+    isLoading,
+    prefillProgress,
+    heatmapVisible,
+    copiedId,
+    isSpeechPlaybackAvailable,
+    speakingMessageId,
+    onDelete,
+    onEdit,
+    onRegenerate,
+    onContinue,
+    onRegenerateFromToken,
+    onSpeakMessage,
+    onStopSpeaking,
+    copyMessage,
+    saveEdit,
+    toggleThinking,
+    toggleHeatmap,
+    t,
+  ]);
+
+  if (messages.length === 0 && !streamingContent && !streamingThinking) {
+    return (
+      <Container ref={containerRef} className={className}>
+        <EmptyState>
+          <div style={{ position: 'relative', width: 80, height: 80 }}>
+            <Circle $size={80} $opacity={0.35} />
+            <Circle $size={56} $opacity={0.25} style={{ top: 12, left: 12 }} />
+            <Circle $size={32} $opacity={0.18} style={{ top: 24, left: 24 }} />
+          </div>
+          {t('chat.messages.empty', 'Awaiting Input')}
+        </EmptyState>
+      </Container>
+    );
+  }
+
+  return (
+    <Container ref={containerRef} className={className}>
+      {renderedHistory}
 
       {/* Streaming response (not yet a full message) */}
       {(streamingContent != null || streamingThinking) && (
@@ -687,7 +761,7 @@ export function ChatMessages({
             <ThinkingBlock $open={streamThinkingOpen}>
               <ThinkingHeader onClick={() => setStreamThinkingOpen((v) => !v)}>
                 <ThinkingChevron $open={streamThinkingOpen}>▶</ThinkingChevron>
-                {t('chat.messages.thinkingStreaming', 'Thinking...')}
+                {t('chat.messages.thinkingStreaming', 'Thinking...')} ({streamingThinking.length.toLocaleString()} chars)
                 <Spacer />
                 <ShowHideBtn onClick={(e) => { e.stopPropagation(); setStreamThinkingOpen((v) => !v); }}>
                   {streamThinkingOpen ? t('common.hide', 'Hide') : t('common.show', 'Show')}
@@ -695,14 +769,14 @@ export function ChatMessages({
               </ThinkingHeader>
               {streamThinkingOpen && (
                 <StreamThinkingBody>
-                  <ThinkingContent><MarkdownContent content={streamingThinking} /></ThinkingContent>
+                  <ThinkingContent><MarkdownContent content={streamingThinking} isStreaming /></ThinkingContent>
                 </StreamThinkingBody>
               )}
             </ThinkingBlock>
           )}
           {streamingContent ? (
             <div data-testid="streaming-assistant-response-content">
-              <MarkdownContent content={streamingContent} />
+              <MarkdownContent content={streamingContent} isStreaming />
               <Cursor />
             </div>
           ) : (

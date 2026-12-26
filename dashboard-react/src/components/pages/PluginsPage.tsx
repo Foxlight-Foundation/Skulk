@@ -256,6 +256,7 @@ function NodeCard({ pluginId, node, title, defaultExpanded = false, collapsible 
 
 /** Render configuration declared by installed plugins, without provider-specific UI. */
 function PluginInventory() {
+  const [refreshing, setRefreshing] = useState(false);
   const runtimes = useGetManagedRuntimesQuery();
   const session = useSyncExternalStore(operatorSession.subscribe, operatorSession.snapshot);
   const [accessOpen, setAccessOpen] = useState(false);
@@ -371,7 +372,12 @@ function PluginInventory() {
       </Filters>
     </>} filter={filter} onRetryInstall={retryInstall} onUpdate={reviewUpdate} nodeEvidence={pluginId => query.error ? undefined : query.data?.find(plugin => plugin.pluginId === pluginId)} nodeNames={pluginId => query.data?.find(plugin => plugin.pluginId === pluginId)?.nodes.map(node => node.nodeId) ?? []}
       renderDetails={nodeCards} />
-    <Button type="button" variant="outline" size="sm" disabled={query.isFetching || runtimes.isFetching} onClick={() => { void query.refetch(); void runtimes.refetch(); }}>{t('plugins.refresh', 'Refresh')}</Button>
+    {/* Background polls refetch every few seconds; only a refresh the owner
+        asked for disables the button, or it would blink on every poll. */}
+    <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => {
+      setRefreshing(true);
+      void Promise.allSettled([query.refetch(), runtimes.refetch()]).finally(() => setRefreshing(false));
+    }}>{t('plugins.refresh', 'Refresh')}</Button>
     {query.isLoading ? <p>{t('plugins.loading', 'Loading plugins…')}</p> : null}
     {query.error ? <p role="alert">{pluginAccessRefused(query.error)
       ? t('plugins.accessRequired', 'Plugin management is unavailable. Open the host dashboard through localhost or Tailscale, or use a paired operator with plugin access.')
