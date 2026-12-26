@@ -10,6 +10,12 @@ This project records release notes here and mirrors public-facing notes in
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
+- Plugins come back by themselves after Skulk is updated onto another Python,
+  such as moving a Linux machine from a source install to the package. The
+  plugin service refused the update every five minutes, copying Skulk again
+  each time, and a plugin that did return stopped at once.
+- **Try again** on the Plugins page is no longer ignored while Skulk is retrying
+  the update in the background.
 
 ## [2.6.0] - 2026-12-22
 

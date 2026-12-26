@@ -691,6 +691,14 @@ async def test_a_refused_reload_removes_the_unselected_candidate_generation(
         "skulk.extensions.managed_services.stage_service_runtime", stage
     )
     monkeypatch.setattr("skulk.extensions.managed_services.manager_request", request)
+
+    def this_interpreter(base: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        "skulk.extensions.managed_services.registered_unit_names_base",
+        this_interpreter,
+    )
     services = ManagedServices(tmp_path / "connection.json")
     services.connection = ServiceConnection(
         manager_root=str(tmp_path), profile_id=PROFILE
@@ -755,6 +763,92 @@ async def test_a_legacy_manager_under_another_interpreter_is_left_for_setup(
     update = services.runtime_update()
     assert update is not None
     assert (update.phase, update.failure) == ("failed", "other_interpreter")
+
+
+async def _refresh_under_another_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> tuple[ManagedServices, list[str], list[object]]:
+    """Run one refresh against a manager that knows reloads but cannot take one."""
+    from skulk.extensions import managed_services
+    from skulk.extensions.runtime_manager import ManagerBuildMismatchError
+    from skulk.extensions.service_snapshot import ServiceSnapshot
+
+    staged: list[object] = []
+    registered: list[str] = []
+
+    async def stage(root: Path) -> ServiceSnapshot:
+        staged.append(root)
+        generation = tmp_path / "core-runtimes" / ("d" * 32)
+        private_directory(generation)
+        return ServiceSnapshot(
+            generation="d" * 32,
+            manifest_sha256="e" * 64,
+            skulk_build_sha256="f" * 64,
+            copied_files=1,
+            copied_bytes=1,
+        )
+
+    async def request(root: Path, request: object) -> dict[str, JsonValue]:
+        if isinstance(request, InventoryRequest):
+            return {"result": {"installations": [], "reload_runtime": True}}
+        return {"error": "staged service runtime differs"}
+
+    def another_interpreter(base: Path) -> bool:
+        return False
+
+    def connected() -> str:
+        return scope
+
+    monkeypatch.setattr(managed_services, "stage_service_runtime", stage)
+    monkeypatch.setattr(managed_services, "manager_request", request)
+    monkeypatch.setattr(managed_services, "connected_scope", connected)
+    monkeypatch.setattr(
+        managed_services, "registered_unit_names_base", another_interpreter
+    )
+    services = ManagedServices(tmp_path / "connection.json")
+    services.connection = ServiceConnection(
+        manager_root=str(tmp_path), profile_id=PROFILE
+    )
+    services.register_again = lambda: registered.append("again")
+    services._schedule_runtime_refresh(  # pyright: ignore[reportPrivateUsage]
+        ManagerBuildMismatchError("a" * 64, "f" * 64)
+    )
+    await services.refresh_settled()
+    await asyncio.sleep(0)
+    update = services.runtime_update()
+    assert update is not None
+    assert (update.phase, update.failure) == ("failed", "other_interpreter")
+    return services, registered, staged
+
+
+async def test_a_user_service_on_another_interpreter_is_registered_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A source install replaced by the package: no copy the manager would refuse."""
+    _, registered, staged = await _refresh_under_another_interpreter(
+        tmp_path, monkeypatch, "user"
+    )
+    assert registered == ["again"]
+    assert staged == []
+
+
+async def test_a_system_service_on_another_interpreter_is_copied_for_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only an elevated setup helps, so no copy is made every five minutes."""
+    from skulk.extensions.runtime_manager import ManagerBuildMismatchError
+
+    services, _, staged = await _refresh_under_another_interpreter(
+        tmp_path, monkeypatch, "system"
+    )
+    assert len(staged) == 1
+    assert not (tmp_path / "core-runtimes" / ("d" * 32)).exists()
+    services.runtime_refreshed = None
+    services._schedule_runtime_refresh(  # pyright: ignore[reportPrivateUsage]
+        ManagerBuildMismatchError("a" * 64, "f" * 64)
+    )
+    await services.refresh_settled()
+    assert len(staged) == 1
 
 
 @pytest.mark.parametrize(

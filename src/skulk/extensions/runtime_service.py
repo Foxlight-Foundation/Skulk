@@ -268,6 +268,12 @@ class RuntimeService:
                     ) as (_, verified_host):
                         if self.selector.current() != self.selection:
                             raise ValueError("runtime selection changed")
+                        # Verification may have adopted another Python patch
+                        # release, which the owner checks against its selection.
+                        self.selection = (
+                            self.selector.follow_interpreter(verified_host)
+                            or self.selection
+                        )
                         RuntimeLock(self.root, "supervisor.lock").close()
                         if not stopped.is_set():
                             await finish_runtime_work(

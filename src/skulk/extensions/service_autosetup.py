@@ -12,6 +12,7 @@ command, because registering a system service needs local elevation.
 import asyncio
 import os
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Final, Literal, final
 
@@ -158,15 +159,37 @@ class ServiceSetupRunner:
         # recorded before it is not reported over its outcome.
         self._finished_at: float | None = None
 
-    def start(self) -> None:
+    def start(self, after: Callable[[], Awaitable[None]] | None = None) -> None:
         """Begin setup in the background unless one is already running.
 
         A host connected to a system service is not set up again here: that
         needs elevation, which a node never requests on its own.
-        """
-        self._begin(None)
 
-    def _begin(self, repair: Literal["relocated", "updated"] | None) -> None:
+        Args:
+            after: Work this setup must not run beside, awaited first. The
+                setup counts as running meanwhile, so the owner's request is
+                neither dropped nor in contention with it.
+        """
+        self._begin(None, after)
+
+    def register_again(self) -> None:
+        """Register a user service that starts another interpreter, once per process.
+
+        A Skulk update can move the interpreter while the previous manager
+        still runs and answers. It refuses every runtime built for the new
+        interpreter, so nothing but a new registration brings plugins back.
+        """
+        if self._repair_attempted:
+            return
+        self._repair_attempted = True
+        logger.info("plugin service names another interpreter; setting it up again")
+        self._begin("relocated")
+
+    def _begin(
+        self,
+        repair: Literal["relocated", "updated"] | None,
+        after: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         if self._task is not None and not self._task.done():
             return
         self._repair = repair
@@ -183,7 +206,7 @@ class ServiceSetupRunner:
             return
         self._error = None
         self._progress = "Starting plugin setup..."
-        self._task = asyncio.create_task(self._run())
+        self._task = asyncio.create_task(self._run(after))
 
     async def _repair_moved_interpreter(self, root: Path) -> bool:
         """Re-register a silent user service whose interpreter changed, once.
@@ -211,8 +234,10 @@ class ServiceSetupRunner:
         self._progress = message
         logger.info(f"plugin service setup: {message}")
 
-    async def _run(self) -> None:
+    async def _run(self, after: Callable[[], Awaitable[None]] | None) -> None:
         try:
+            if after is not None:
+                await after()
             await setup_service("user", self._report)
         except ServiceReadinessPendingError:
             self._error = (

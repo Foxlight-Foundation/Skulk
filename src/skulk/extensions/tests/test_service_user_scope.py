@@ -1000,6 +1000,14 @@ async def test_a_skulk_update_reads_as_setting_up_until_the_manager_attaches(
     monkeypatch.setattr(service_autosetup, "setup_service", setup)
     monkeypatch.setattr(service_autosetup, "_manager_answers", answers)
     services, copied, manager = _updating_services(monkeypatch, root)
+
+    def this_interpreter(_base: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        "skulk.extensions.managed_services.registered_unit_names_base",
+        this_interpreter,
+    )
     app = FastAPI()
     app.include_router(
         create_plugins_router(LoadedExtensions([], managed_services=services), None)
@@ -1109,10 +1117,31 @@ async def test_a_failed_update_names_its_next_step_until_a_setup_supersedes_it(
     assert (await runner.status(update)).state == "ready"
 
 
-async def test_no_setup_starts_under_a_background_retry_of_a_failed_update(
+async def test_registering_again_happens_once_and_only_for_a_user_service(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Try again must not contend with a refresh retry that is already running."""
+    """An update found under another interpreter repairs itself, without a loop."""
+    layouts = _layouts(monkeypatch, tmp_path)
+    _connect(monkeypatch, tmp_path, layouts["user"].root)
+    scopes: list[str | None] = []
+
+    async def setup(scope: str | None, _report: object) -> SetupOperation:
+        scopes.append(scope)
+        return _operation()
+
+    monkeypatch.setattr(service_autosetup, "setup_service", setup)
+    runner = ServiceSetupRunner()
+    runner.register_again()
+    await _settle(runner)
+    runner.register_again()
+    await _settle(runner)
+    assert scopes == ["user"]
+
+
+async def test_try_again_waits_for_a_background_retry_of_a_failed_update(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Try again neither contends with a running refresh retry nor is dropped."""
     layouts = _layouts(monkeypatch, tmp_path)
     root = layouts["user"].root
     _connect(monkeypatch, tmp_path, root)
@@ -1151,19 +1180,17 @@ async def test_no_setup_starts_under_a_background_retry_of_a_failed_update(
         async with httpx.AsyncClient(
             transport=transport, base_url="https://localhost"
         ) as client:
-            # Neither the owner's retry nor the silent-service repair starts.
+            # The request is taken at once; the setup itself waits.
             pressed = await client.post(prefix + "/setup", headers=owner)
             assert pressed.status_code == 200, pressed.text
-            assert pressed.json()["state"] == "failed"
+            assert pressed.json()["state"] == "setting_up"
             assert pressed.json()["purpose"] == "update"
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
             assert setups == []
 
+            # The attempt ends, and the owner's setup starts without another press.
             retrying.set()
             await services.runtime_refresh
-            # With no attempt running, the owner's retry starts setup.
-            started = await client.post(prefix + "/setup", headers=owner)
-            assert started.json()["state"] == "setting_up"
             for _ in range(100):
                 if setups:
                     break

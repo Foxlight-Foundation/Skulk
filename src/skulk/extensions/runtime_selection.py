@@ -473,6 +473,36 @@ class RuntimeSelector:
             return None
         return RuntimeSelection.model_validate_json(raw)
 
+    def follow_interpreter(self, host: QualifiedHost) -> RuntimeSelection | None:
+        """Record the interpreter an adopted generation now runs on.
+
+        A Skulk update can bring another Python patch release. Verification
+        re-points the selected generation at it, and an owner compares the
+        version recorded here with the one it runs on, so a selection naming
+        the previous version would stop the plugin from ever starting again.
+        Only that measurement changes: the revision and operation identity
+        stay, because nothing the owner reviewed did.
+
+        Call only while holding the installer lock, after the selected
+        generation verified on this host.
+
+        Args:
+            host: The host the generation was just verified on.
+
+        Returns:
+            The current selection, updated when its version differed; None
+            when nothing is selected.
+        """
+        current = self.current()
+        if current is None or current.python_version == host.python_version:
+            return current
+        followed = current.model_copy(update={"python_version": host.python_version})
+        write_private(
+            self.root / "runtime-selection.json",
+            canonical_json(followed.model_dump(mode="json")),
+        )
+        return followed
+
     def introduces(self, runtime_digest: str) -> bool:
         """Whether selecting this generation would put a different release in place.
 
