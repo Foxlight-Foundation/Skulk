@@ -88,6 +88,7 @@ from skulk.worker.engines.mlx.generator.speculative_sampling import (
     residual_sample,
     warp_to_probs,
 )
+from skulk.worker.engines.mlx.generator.stop_sequences import StopSequenceFilter
 from skulk.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
     detect_thinking_prompt_suffix,
@@ -2629,11 +2630,7 @@ def _mlx_generate_native_vision_unisolated(
         raise ValueError("Native vision generation requires pixel values")
 
     prompt_token_count = len(all_prompt_tokens)
-    stop_sequences: list[str] = (
-        ([task.stop] if isinstance(task.stop, str) else task.stop)
-        if task.stop is not None
-        else []
-    )
+    stop_filter = StopSequenceFilter(task.stop)
     eos_token_ids = set(eos_ids_from_tokenizer(tokenizer))
 
     detokenizer = cast(_DetokenizerProtocol, cast(object, tokenizer.detokenizer))
@@ -2646,8 +2643,7 @@ def _mlx_generate_native_vision_unisolated(
     generation_start_time = prompt_start_time
     prompt_tps = 0.0
     first_token_seen = False
-    accumulated_text = ""
-    max_stop_len = max(map(len, stop_sequences), default=0)
+    stop_matched = False
     completion_tokens = 0
     reasoning = ReasoningTokenCount.for_tokenizer(
         tokenizer, starts_in_thinking=starts_in_thinking
@@ -2766,21 +2762,9 @@ def _mlx_generate_native_vision_unisolated(
         text = detokenizer.last_segment
         reasoning.add(token_id)
 
-        stop_matched = False
-        if stop_sequences:
-            accumulated_text += text
-            for stop_sequence in stop_sequences:
-                if stop_sequence in accumulated_text:
-                    stop_index = accumulated_text.find(stop_sequence)
-                    text_before_stop = accumulated_text[:stop_index]
-                    chunk_start = len(accumulated_text) - len(text)
-                    text = text_before_stop[chunk_start:]
-                    accumulated_text = text_before_stop
-                    final_finish_reason = "stop"
-                    stop_matched = True
-                    break
-            if not stop_matched and len(accumulated_text) > max_stop_len:
-                accumulated_text = accumulated_text[-max_stop_len:]
+        stop_matched = stop_filter.matches(text)
+        if stop_matched:
+            final_finish_reason = "stop"
 
         logprob: float | None = None
         top_logprobs: list[TopLogprobItem] | None = None
@@ -2796,14 +2780,16 @@ def _mlx_generate_native_vision_unisolated(
         if on_generation_token is not None:
             on_generation_token()
 
-        yield GenerationResponse(
-            text=text,
-            token=token_id,
-            logprob=logprob,
-            top_logprobs=top_logprobs,
-            finish_reason=None,
-            stats=None,
-            usage=None,
+        yield from stop_filter.release(
+            GenerationResponse(
+                text=text,
+                token=token_id,
+                logprob=logprob,
+                top_logprobs=top_logprobs,
+                finish_reason=None,
+                stats=None,
+                usage=None,
+            )
         )
 
         if stop_matched:
@@ -2812,19 +2798,11 @@ def _mlx_generate_native_vision_unisolated(
         final_finish_reason = "length"
 
     detokenizer.finalize()
-    final_text = detokenizer.last_segment
+    # Whatever the detokenizer still holds came after a matched stop sequence.
+    final_text = "" if stop_matched else detokenizer.last_segment
 
-    if stop_sequences and final_text:
-        for stop_sequence in stop_sequences:
-            combined_text = accumulated_text + final_text
-            if stop_sequence in combined_text:
-                stop_index = combined_text.find(stop_sequence)
-                final_text = combined_text[len(accumulated_text) : stop_index]
-                accumulated_text = combined_text[:stop_index]
-                final_finish_reason = "stop"
-                break
-    else:
-        accumulated_text += final_text
+    if stop_filter.matches(final_text):
+        final_finish_reason = "stop"
 
     generation_elapsed = time.perf_counter() - generation_start_time
     generation_tps = (
@@ -2851,12 +2829,14 @@ def _mlx_generate_native_vision_unisolated(
     if on_generation_token is not None:
         on_generation_token()
 
-    yield GenerationResponse(
-        text=final_text,
-        token=0,
-        finish_reason=final_finish_reason,
-        stats=final_stats,
-        usage=final_usage,
+    yield from stop_filter.release(
+        GenerationResponse(
+            text=final_text,
+            token=0,
+            finish_reason=final_finish_reason,
+            stats=final_stats,
+            usage=final_usage,
+        )
     )
 
     with (
@@ -3180,13 +3160,7 @@ def mlx_generate(
         top_k=task.top_k if task.top_k is not None else 0,
     )
 
-    # Normalize stop sequences to a list
-    stop_sequences: list[str] = (
-        ([task.stop] if isinstance(task.stop, str) else task.stop)
-        if task.stop is not None
-        else []
-    )
-    max_stop_len = max((len(s) for s in stop_sequences), default=0)
+    stop_filter = StopSequenceFilter(task.stop)
 
     if vision is not None and vision.pixel_values is not None:
         # A one-rank placement still receives an MLX distributed group, but it
@@ -3449,7 +3423,6 @@ def mlx_generate(
     last_token = prompt_tokens[-1:] if uses_pipeline_decode else prompt_tokens[-2:]
 
     # max_tokens was resolved by context admission above, before prefill.
-    accumulated_text = ""
     generated_token_ids: list[int] = []
     generation_start_time = time.perf_counter()
     usage: Usage | None = None
@@ -3764,8 +3737,6 @@ def mlx_generate(
             )
         if kv_prefix_cache is not None:
             generated_token_ids.append(int(out.token))
-        if stop_sequences:
-            accumulated_text += out.text
 
         reasoning.add(int(out.token))
 
@@ -3774,19 +3745,9 @@ def mlx_generate(
         finish_reason: FinishReason | None = cast(
             FinishReason | None, out.finish_reason
         )
-        stop_matched = False
-
-        if stop_sequences:
-            for stop_seq in stop_sequences:
-                if stop_seq in accumulated_text:
-                    # Trim text to just before the stop sequence
-                    stop_index = accumulated_text.find(stop_seq)
-                    text_before_stop = accumulated_text[:stop_index]
-                    chunk_start = len(accumulated_text) - len(out.text)
-                    text = text_before_stop[chunk_start:]
-                    finish_reason = "stop"
-                    stop_matched = True
-                    break
+        stop_matched = stop_filter.matches(text)
+        if stop_matched:
+            finish_reason = "stop"
 
         is_done = finish_reason is not None
 
@@ -3898,14 +3859,16 @@ def mlx_generate(
         if on_generation_token is not None:
             on_generation_token()
 
-        yield GenerationResponse(
-            text=text,
-            token=out.token,
-            logprob=logprob,
-            top_logprobs=top_logprobs,
-            finish_reason=finish_reason,
-            stats=stats,
-            usage=usage,
+        yield from stop_filter.release(
+            GenerationResponse(
+                text=text,
+                token=out.token,
+                logprob=logprob,
+                top_logprobs=top_logprobs,
+                finish_reason=finish_reason,
+                stats=stats,
+                usage=usage,
+            )
         )
 
         if is_done:
@@ -3930,7 +3893,3 @@ def mlx_generate(
             ):
                 mx_barrier(group)
             break
-
-        # Limit accumulated_text to what's needed for stop sequence detection
-        if max_stop_len > 0 and len(accumulated_text) > max_stop_len:
-            accumulated_text = accumulated_text[-max_stop_len:]

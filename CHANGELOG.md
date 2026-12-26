@@ -10,6 +10,8 @@ This project records release notes here and mirrors public-facing notes in
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
+- A stop word no longer leaks its first part into the reply on MLX models. With
+  the stop word "dragonfruit" a reply could end in "dragon".
 
 ## [2.6.0] - 2026-12-22
 

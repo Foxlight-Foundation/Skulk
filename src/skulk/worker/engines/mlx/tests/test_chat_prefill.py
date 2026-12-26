@@ -124,7 +124,6 @@ def test_prefill_shares_steps_and_cancels_cleanly(
         if engine.step():
             break
     assert engine._active_tasks[first].completion_tokens == 1
-    assert engine._active_tasks[first].potential_stop_sequence_text == ""
     progress: list[tuple[int, int]] = []
 
     def report(done: int, total: int) -> None:
@@ -178,10 +177,20 @@ def test_interleaved_eviction_cannot_replace_a_different_prefix(
 def test_stop_marker_spanning_tokens_uses_only_a_suffix(
     engine: SkulkBatchGenerator,
 ) -> None:
-    """Each token here emits x. Match the first three without leaking an active UID."""
+    """Each token here emits x. Match the first three without leaking any of them."""
     task = _task().model_copy(update={"stop": ["xxx", "zz"]})
     uid = engine.submit(TaskId(), task, "abcdef")
-    assert len(_drain(engine)[uid]) == 3
+    responses = [
+        response
+        for _ in range(40)
+        if engine.has_work
+        for sent_uid, response in engine.step()
+        if sent_uid == uid
+    ]
+    assert "".join(response.text for response in responses) == ""
+    assert responses[-1].finish_reason == "stop"
+    assert responses[-1].usage is not None
+    assert responses[-1].usage.completion_tokens == 3
     assert not engine.has_work
 
 
