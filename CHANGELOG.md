@@ -7,6 +7,19 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
+  a very large whole number such as a `seed`, could not be written to the event
+  log, and that ended Skulk on the main machine. Broken characters are now
+  repaired; numbers beyond 64 bits and very deep nesting are refused.
+- `developer` messages work with models on a Mac whose chat format has no such
+  role. They are read as system messages.
+- On a Mac, a conversation the model's chat format does not accept no longer
+  stops the model for everyone until it reloads. Only that request is refused. A
+  conversation with just a system message did this with Qwen models. A negative
+  `temperature` or `top_logprobs` and a `min_p` above 1 are refused the same way, and a `seed` of
+  -1 or a very large `top_k` now works.
+- Asking a running chat model for a picture is refused with a clear message. The
+  request used to stop that model for everyone until it reloaded.
 - Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
   `<channel|>` in the answer.
 - A model is no longer offered on a machine whose memory is already promised to

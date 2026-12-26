@@ -216,11 +216,11 @@ async def test_inference_catalog_misses_are_not_found(
     assert running_error.value.status_code == 404
 
     image_validator = cast(
-        Callable[[ModelId], Awaitable[ModelId]],
+        Callable[[ModelId, ModelTask], Awaitable[ModelId]],
         object.__getattribute__(api, "_validate_image_model"),
     )
     with pytest.raises(HTTPException) as image_error:
-        await image_validator(model_id)
+        await image_validator(model_id, ModelTask.TextToImage)
     assert image_error.value.status_code == 404
 
     embedding_validator = cast(
@@ -230,6 +230,91 @@ async def test_inference_catalog_misses_are_not_found(
     with pytest.raises(HTTPException) as embedding_error:
         await embedding_validator(model_id)
     assert embedding_error.value.status_code == 404
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["generations", "edits"])
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_images_refuse_a_running_chat_model(
+    path: str, replaced: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A picture request must not reach a chat runner, which would stop on it.
+
+    The runner keeps the card it started with, so a card that replaced it since
+    does not decide.
+    """
+
+    card = ModelCard(
+        model_id=ModelId("mlx-community/chat-only"),
+        storage_size=Memory.from_mb(100),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    api = object.__new__(API)
+    api.state = _build_running_state(card)
+
+    images = [ModelTask.TextToImage, ModelTask.ImageToImage]
+    listed = card.model_copy(update={"tasks": images}) if replaced else card
+
+    async def _load(_model_id: ModelId) -> ModelCard:
+        return listed
+
+    monkeypatch.setattr(ModelCard, "load", _load)
+    validator = cast(
+        Callable[[ModelId, ModelTask], Awaitable[ModelId]],
+        object.__getattribute__(api, "_validate_image_model"),
+    )
+    task = ModelTask.TextToImage if path == "generations" else ModelTask.ImageToImage
+
+    with pytest.raises(HTTPException) as refused:
+        await validator(card.model_id, task)
+
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_a_chat_replica_does_not_block_another_instances_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request for one instance is judged by that instance alone."""
+
+    chat = ModelCard(
+        model_id=ModelId("mlx-community/replaced"),
+        storage_size=Memory.from_mb(100),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    images = chat.model_copy(update={"tasks": [ModelTask.TextToImage]})
+    old = _build_running_state(chat).instances[InstanceId("instance-1")]
+    new = _build_running_state(images).instances[InstanceId("instance-1")]
+    wanted = InstanceId("instance-2")
+    api = object.__new__(API)
+    api.state = State(
+        instances={
+            old.instance_id: old,
+            wanted: new.model_copy(update={"instance_id": wanted}),
+        }
+    )
+
+    async def _load(_model_id: ModelId) -> ModelCard:
+        return images
+
+    monkeypatch.setattr(ModelCard, "load", _load)
+    validator = cast(
+        Callable[[ModelId, ModelTask, InstanceId | None], Awaitable[ModelId]],
+        object.__getattribute__(api, "_validate_image_model"),
+    )
+
+    assert await validator(chat.model_id, ModelTask.TextToImage, wanted) == (
+        chat.model_id
+    )
+    with pytest.raises(HTTPException) as refused:
+        await validator(chat.model_id, ModelTask.TextToImage, None)
+    assert refused.value.status_code == 400
 
 
 @pytest.mark.anyio
