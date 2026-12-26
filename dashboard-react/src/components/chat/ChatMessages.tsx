@@ -293,6 +293,18 @@ const AttachFile = styled.span`
   color: ${({ theme }) => theme.colors.subtleText};
 `;
 
+const ErrorNotice = styled.div`
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-radius: ${({ theme }) => theme.radii.sm};
+  background: ${({ theme }) => theme.colors.errorBg};
+  color: ${({ theme }) => theme.colors.errorText};
+  font-family: ${({ theme }) => theme.fonts.body};
+  font-size: ${({ theme }) => theme.fontSizes.sm};
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+`;
+
 const TruncationNotice = styled.div`
   display: flex;
   align-items: center;
@@ -610,6 +622,7 @@ export function ChatMessages({
                       )}
                     </TruncationNotice>
                   )}
+                  {msg.errorMessage && <ErrorNotice role="status" data-testid="reply-error">{msg.errorMessage}</ErrorNotice>}
                 </div>
               ) : (
                 <UserContent>{msg.content}</UserContent>
@@ -626,7 +639,7 @@ export function ChatMessages({
 
               {/* Action buttons */}
               <Actions>
-                <Button variant="ghost" size="sm" onClick={() => copyMessage(msg.id, msg.content)}>
+                <Button variant="ghost" size="sm" onClick={() => copyMessage(msg.id, msg.content || msg.errorMessage || '')}>
                   {copiedId === msg.id ? '✓' : t('common.copy', 'Copy')}
                 </Button>
                 {msg.role === 'assistant' && msg.tokens && (

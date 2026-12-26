@@ -139,6 +139,17 @@ describe('retained conversation edits', () => {
     expect(await readRetainedChatEdits()).toEqual([]);
   });
 
+  it('keeps a failed reply marked as an error in the fork, so it is never sent to a model', async () => {
+    const before = await seed(), local = changed(before, 'Local question');
+    const failed = { id: 'failed', role: 'assistant', content: 'Partial', timestamp: 2, errorMessage: 'Error: Busy.' };
+    (local.conversations as Record<string, { messages: unknown[] }>).a.messages.push(failed);
+    await foreignCommit(changed(before, 'Canonical'));
+    await writeChatStorage(chatStorageChanges(before, local), true, local);
+    const id = await resolveRetainedChatEdit((await readRetainedChatEdits())[0].id, 'fork');
+    const saved = (await readCommittedChatStorage()).conversations as Record<string, { messages: unknown[] }>;
+    expect(saved[id!].messages[1]).toEqual(failed);
+  });
+
   it('preserves both versions if quota refuses a requested fork', async () => {
     const before = await seed(), local = changed(before, 'Local fork'), foreign = changed(before, 'Canonical');
     await foreignCommit(foreign);

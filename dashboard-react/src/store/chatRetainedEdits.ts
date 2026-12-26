@@ -90,6 +90,7 @@ function forkConversation(original: Record<string, unknown>, id: string): Record
     // continuation attempts, grants and future affinity fields cannot migrate.
     const following: Record<string, unknown> = { id: message.id, role: message.role, content: message.content, timestamp: message.timestamp };
     if (typeof message.thinkingContent === 'string') following.thinkingContent = message.thinkingContent;
+    if (typeof message.errorMessage === 'string') following.errorMessage = message.errorMessage;
     if (Array.isArray(message.attachments)) following.attachments = (message.attachments as unknown[]).map(value => {
       const attachment = object(value);
       if (typeof attachment.id !== 'string' || typeof attachment.name !== 'string' || typeof attachment.type !== 'string') throw new Error('Retained attachment cannot be restored.');
