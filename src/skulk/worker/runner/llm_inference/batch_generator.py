@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 import mlx.core as mx
+from jinja2.exceptions import TemplateError
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from skulk.shared.constants import SKULK_MAX_CONCURRENT_REQUESTS
@@ -48,6 +49,45 @@ from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 
 from .model_output_parsers import apply_all_parsers
 from .tool_parsers import ToolParser
+
+
+class PromptRefusedError(Exception):
+    """A request whose messages the model's chat format does not accept.
+
+    Many formats refuse some conversations, such as one with only a system
+    message. That says nothing about the engine, so the runner ends this
+    request and stays alive.
+    """
+
+
+def _render_prompt(
+    tokenizer: TokenizerWrapper,
+    task_params: TextGenerationTaskParams,
+    model_card: ModelCard | None,
+) -> str:
+    """Render the prompt, raising ``PromptRefusedError`` for unusable messages.
+
+    Every rank renders the same messages with the same format, so all of them
+    reach the same verdict before any collective.
+    """
+    try:
+        return apply_chat_template(tokenizer, task_params, model_card=model_card)
+    except (
+        TemplateError,
+        ValueError,
+        TypeError,
+        LookupError,
+        AttributeError,
+    ) as error:
+        raise PromptRefusedError(
+            f"This model's chat format does not accept these messages: {error}"
+        ) from error
+
+
+def _refused[T](error: PromptRefusedError) -> Generator[T]:
+    """A generation that fails with ``error`` at its first step."""
+    raise error
+    yield  # pyright: ignore[reportUnreachable]
 
 
 class Cancelled:
@@ -375,17 +415,21 @@ class SequentialGenerator(InferenceGenerator):
             if self._queue:
                 self._start_next()
 
-        except VisionPreprocessingError as e:
-            # A request whose images could not be prepared fails as a request.
-            # Every rank reaches the same verdict from the same images and the
-            # same install, so terminating just this task keeps the ring in
+        except (VisionPreprocessingError, PromptRefusedError) as e:
+            # A request whose images or messages the model cannot take fails as
+            # a request. Every rank reaches the same verdict from the same input
+            # and the same install, so terminating just this task keeps the ring in
             # lockstep, and the node goes on serving text and other vision
             # requests instead of crash-looping on one bad one.
             self._retire_task(task.task_id)
             self._send_error(task, e)
             record_runner_phase(
                 "completion",
-                event="vision_preprocessing_failed",
+                event=(
+                    "prompt_refused"
+                    if isinstance(e, PromptRefusedError)
+                    else "vision_preprocessing_failed"
+                ),
                 task_id=task.task_id,
                 command_id=str(task.command_id),
                 include_memory=True,
@@ -424,6 +468,9 @@ class SequentialGenerator(InferenceGenerator):
         )
         try:
             prompt, mlx_gen = self._build_generator(task)
+        except PromptRefusedError as e:
+            # Raised again by the first step, which ends only this request.
+            prompt, mlx_gen = "", _refused(e)
         except Exception as e:
             self._send_error(task, e)
             raise
@@ -499,8 +546,8 @@ class SequentialGenerator(InferenceGenerator):
                 task_id=task.task_id,
             ),
         ):
-            prompt = apply_chat_template(
-                self.tokenizer, task.task_params, model_card=self.model_card
+            prompt = _render_prompt(
+                self.tokenizer, task.task_params, self.model_card
             )
         if not self._logged_first_request_shape:
             log_request_shape(
@@ -794,15 +841,19 @@ class BatchGenerator(InferenceGenerator):
                 )
                 rejected.append((task.task_id, Finished()))
                 continue
-            except VisionPreprocessingError as e:
+            except (VisionPreprocessingError, PromptRefusedError) as e:
                 self._release_request(task.task_id)
-                # Same lockstep argument as the admission arm above: the images
+                # Same lockstep argument as the admission arm above: the input
                 # and the install are identical on every rank, so rejecting the
                 # one request leaves the batch engine consistent.
                 self._send_error(task, e)
                 record_runner_phase(
                     "completion",
-                    event="vision_preprocessing_failed",
+                    event=(
+                        "prompt_refused"
+                        if isinstance(e, PromptRefusedError)
+                        else "vision_preprocessing_failed"
+                    ),
                     task_id=task.task_id,
                     command_id=str(task.command_id),
                     include_memory=True,
@@ -991,8 +1042,8 @@ class BatchGenerator(InferenceGenerator):
                 task_id=task.task_id,
             ),
         ):
-            prompt = apply_chat_template(
-                self.tokenizer, task.task_params, model_card=self.model_card
+            prompt = _render_prompt(
+                self.tokenizer, task.task_params, self.model_card
             )
         if not self._logged_first_request_shape:
             log_request_shape(

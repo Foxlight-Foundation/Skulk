@@ -7,6 +7,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
+  a very large whole number such as a `seed`, could not be written to the event
+  log, and that ended Skulk on the main machine. Broken characters are now
+  repaired; numbers beyond 64 bits and very deep nesting are refused.
+- `developer` messages work with models on a Mac whose chat format has no such
+  role. They are read as system messages.
+- On a Mac, a conversation the model's chat format does not accept no longer
+  stops the model for everyone until it reloads. Only that request is refused. A
+  conversation with just a system message did this with Qwen models.
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
