@@ -11,6 +11,7 @@ from openai_harmony import (  # pyright: ignore[reportMissingTypeStubs]
     HarmonyError,  # pyright: ignore[reportUnknownVariableType]
     Role,
     StreamableParser,
+    StreamState,
     load_harmony_encoding,
 )
 
@@ -354,13 +355,17 @@ def parse_gpt_oss(
         if isinstance(response, ToolCallResponse):
             yield response
             continue
-        try:
-            stream.process(response.token)
-        except HarmonyError:
-            logger.error("Encountered critical Harmony Error, returning early")
-            return
-
-        delta = stream.last_content_delta
+        if response.text_cut:
+            # The token still spells the stop sequence; only its text was cut.
+            delta = response.text if stream.state == StreamState.CONTENT else ""
+            response = response.model_copy(update={"text": ""})
+        else:
+            try:
+                stream.process(response.token)
+            except HarmonyError:
+                logger.error("Encountered critical Harmony Error, returning early")
+                return
+            delta = stream.last_content_delta
         ch = stream.current_channel
         recipient = stream.current_recipient
 
@@ -494,7 +499,7 @@ def parse_muse_glimmer(
             yield response
             continue
         text = response.text
-        if not text and response.token in marker_by_id:
+        if not text and not response.text_cut and response.token in marker_by_id:
             text = marker_by_id[response.token]
         yield from _deliver(response, parser.feed(text))
         if response.finish_reason is not None:

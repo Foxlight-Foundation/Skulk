@@ -16,6 +16,17 @@ This project records release notes here and mirrors public-facing notes in
   each time, and a plugin that did return stopped at once.
 - **Try again** on the Plugins page is no longer ignored while Skulk is retrying
   the update in the background.
+- An open dashboard no longer downloads the whole model list about once a
+  second. Each open tab used roughly 2 MB per second and kept Skulk busy.
+- Find Models says it is loading, or that the list could not be loaded, instead
+  of "No models match your search".
+- On a phone, Chat opens on the conversation instead of the history panel.
+- A stop word no longer leaks its first part into the reply on MLX models. With
+  the stop word "dragonfruit" a reply could end in "dragon".
+- Deleting a model from the Model Store asks first and shows its size.
+- When the browser does not allow the microphone, the button in Chat says why.
+  It was greyed out without a reason, which is what most people saw: browsers
+  only allow it over HTTPS or on `localhost`.
 
 ## [2.6.0] - 2026-12-22
 

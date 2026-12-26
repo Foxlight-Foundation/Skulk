@@ -1230,6 +1230,7 @@ export function StoreRegistryTable({
                     icon
                     onClick={() => onDelete(entry, active)}
                     title={t('storeRegistry.deleteModel', 'Delete model')}
+                    aria-label={t('storeRegistry.deleteNamedModel', 'Delete {modelId}', { modelId: entry.model_id })}
                   >
                     <FiTrash2 size={18} />
                   </Button>

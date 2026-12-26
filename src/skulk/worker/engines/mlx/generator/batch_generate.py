@@ -57,6 +57,7 @@ from skulk.worker.engines.mlx.generator.generate import (
     slice_native_pixel_values_for_uncached_suffix,
 )
 from skulk.worker.engines.mlx.generator.reasoning_count import ReasoningTokenCount
+from skulk.worker.engines.mlx.generator.stop_sequences import StopSequenceFilter
 from skulk.worker.engines.mlx.utils_mlx import (
     detect_thinking_prompt_suffix,
     fix_unmatched_think_end_tokens,
@@ -128,14 +129,6 @@ def resolve_request_vision(
         ) from error
 
 
-def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
-    if task_params.stop is None:
-        return []
-    if isinstance(task_params.stop, str):
-        return [task_params.stop]
-    return task_params.stop
-
-
 # mlx-lm's BatchGenerator exposes no public cumulative counters, so these two
 # readers are the only places Skulk touches its private bookkeeping. mlx-lm
 # 0.32.2 moved the loose ``_prompt_time_counter`` / ``_steps_counter`` fields
@@ -187,9 +180,7 @@ class _EngineTask:
     prefill: _PromptPrefill | None
     detokenizer: StreamingDetokenizer
     on_generation_token: Callable[[], None] | None = None
-    stop_sequences: list[str] = field(init=False)
-    max_stop_len: int = field(init=False)
-    potential_stop_sequence_text: str = ""
+    stop_filter: StopSequenceFilter = field(init=False)
     completion_tokens: int = 0
     generation_start_time: float = 0.0
     generation_time_at_start: float = 0.0
@@ -208,8 +199,7 @@ class _EngineTask:
     save_prefix_cache: bool = True
 
     def __post_init__(self) -> None:
-        self.stop_sequences = _stop_sequences(self.task_params)
-        self.max_stop_len = max(map(len, self.stop_sequences), default=0)
+        self.stop_filter = StopSequenceFilter(self.task_params.stop)
 
 
 @dataclass(eq=False)
@@ -687,20 +677,8 @@ class SkulkBatchGenerator:
                 FinishReason | None, response.finish_reason
             )
             task_params = state.task_params
-            if state.stop_sequences:
-                state.potential_stop_sequence_text += text
-                for stop_seq in state.stop_sequences:
-                    if stop_seq in state.potential_stop_sequence_text:
-                        stop_index = state.potential_stop_sequence_text.find(stop_seq)
-                        text_before_stop = state.potential_stop_sequence_text[
-                            :stop_index
-                        ]
-                        chunk_start = len(state.potential_stop_sequence_text) - len(
-                            text
-                        )
-                        text = text_before_stop[chunk_start:]
-                        finish_reason = "stop"
-                        break
+            if state.stop_filter.matches(text):
+                finish_reason = "stop"
 
             is_done = finish_reason is not None
 
@@ -752,9 +730,9 @@ class SkulkBatchGenerator:
                     ),
                 )
 
-            results.append(
-                (
-                    response.uid,
+            results.extend(
+                (response.uid, ready)
+                for ready in state.stop_filter.release(
                     GenerationResponse(
                         text=text,
                         token=response.token,
@@ -763,7 +741,7 @@ class SkulkBatchGenerator:
                         finish_reason=finish_reason,
                         stats=stats,
                         usage=usage,
-                    ),
+                    )
                 )
             )
 
@@ -794,13 +772,6 @@ class SkulkBatchGenerator:
                 ):
                     self._save_completed_prefix_cache(state, finished_cache)
                 del self._active_tasks[response.uid]
-            elif (
-                state.max_stop_len > 0
-                and len(state.potential_stop_sequence_text) > state.max_stop_len
-            ):
-                state.potential_stop_sequence_text = state.potential_stop_sequence_text[
-                    -state.max_stop_len :
-                ]
 
         _step_elapsed = time.perf_counter() - _step_tic
         _overhead = _step_elapsed - _next_elapsed

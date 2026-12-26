@@ -31,6 +31,9 @@ export interface AddedModel {
 }
 
 /** Data and actions used to browse Skulk-supported models or search Hugging Face. */
+/** Whether `models` is the real list yet, so an empty one is never read as "no models". */
+export type ModelCatalogState = 'loading' | 'ready' | 'failed';
+
 export interface ModelBrowserProps {
   /** Optional modal heading composed alongside search and source selection. */
   heading?: string;
@@ -39,6 +42,8 @@ export interface ModelBrowserProps {
   /** Close the containing discovery modal. */
   onClose?: () => void;
   models: ModelInfo[];
+  /** Defaults to ready for callers that already hold the list. */
+  catalogState?: ModelCatalogState;
   selectedModelId: string | null;
   favorites: Set<string>;
   recentModelIds?: string[];
@@ -289,6 +294,7 @@ export function ModelBrowser({
   defaultFitsOnly = false,
   onClose,
   models,
+  catalogState = 'ready',
   selectedModelId,
   favorites,
   recentModelIds,
@@ -618,7 +624,7 @@ export function ModelBrowser({
         </Facets>
         {/* List */}
         <ListArea>
-          {!isHf && <SectionHeader>{t('modelBrowser.resultCount', '{count} model groups', { count: visibleGroups.length })}</SectionHeader>}
+          {!isHf && catalogState === 'ready' && <SectionHeader>{t('modelBrowser.resultCount', '{count} model groups', { count: visibleGroups.length })}</SectionHeader>}
           {!isHf && <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '0 16px 8px' }}>
             {fitsOnly && <Button size="sm" onClick={() => setFitsOnly(false)}>{t('modelBrowser.fitsOnly', 'Fits this cluster')} <FiX aria-hidden="true" /></Button>}
             {picker.selectedFamily && <Button size="sm" onClick={() => picker.setSelectedFamily(null)}>{familyLabel(picker.selectedFamily)} <FiX aria-hidden="true" /></Button>}
@@ -701,8 +707,12 @@ export function ModelBrowser({
                 </>
               )}
               {visibleGroups.length === 0 && (
-                <EmptyMsg>
-                  {picker.searchQuery
+                <EmptyMsg role="status">
+                  {catalogState === 'loading'
+                    ? t('modelBrowser.loadingModels', 'Loading models…')
+                    : catalogState === 'failed'
+                    ? t('modelBrowser.modelsFailed', 'The model list could not be loaded. Close this window and open it again to retry.')
+                    : picker.searchQuery
                     ? t('modelBrowser.noModelsMatch', 'No models match your search')
                     : t('modelBrowser.noModelsAvailable', 'No models available')}
                 </EmptyMsg>
