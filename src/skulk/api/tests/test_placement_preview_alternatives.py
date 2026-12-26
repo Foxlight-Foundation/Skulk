@@ -18,6 +18,10 @@ from fastapi.testclient import TestClient
 import skulk.api.main as api_main
 import skulk.master.placement as placement_module
 from skulk.api.main import API
+from skulk.master.placement_utils import (
+    reserved_placement_inputs,
+    usable_vram_by_node,
+)
 from skulk.shared.election import ElectionMessage
 from skulk.shared.models.model_cards import ModelCard, ModelTask
 from skulk.shared.models.registry import RegistryEngineSupportClaim
@@ -31,14 +35,23 @@ from skulk.shared.types.common import ModelId, NodeId
 from skulk.shared.types.engine_packages import NodeEnginePackage
 from skulk.shared.types.events import IndexedEvent
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.profiling import NodeResources
+from skulk.shared.types.profiling import (
+    AcceleratorMetrics,
+    MemoryUsage,
+    NodeResources,
+    SystemPerformanceProfile,
+)
 from skulk.shared.types.telemetry import NodeTelemetry, TelemetryView
 from skulk.shared.types.worker.instances import (
     Instance,
     InstanceId,
     MlxRingInstance,
 )
-from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
+from skulk.shared.types.worker.runners import (
+    RunnerId,
+    RunnerReady,
+    ShardAssignments,
+)
 from skulk.shared.types.worker.shards import PipelineShardMetadata
 from skulk.utils.channels import channel
 
@@ -640,6 +653,85 @@ async def test_previews_surface_per_host_alternatives(
     assert list(cast("dict[str, object]", assignments["nodeToRunner"]).keys()) == [
         "ryzen-loser"
     ]
+
+
+async def test_preview_counts_memory_promised_to_running_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared-memory machine is previewed with the figures the master admits by."""
+
+    api = _build_api()
+    node = NodeId("strix")
+    api.state.topology.add_node(node)
+    view = api._telemetry_view  # pyright: ignore[reportPrivateUsage]
+    memory = MemoryUsage(
+        ram_total=Memory.from_gb(122),
+        ram_available=Memory.from_gb(104),
+        swap_total=Memory.from_gb(0),
+        swap_available=Memory.from_gb(0),
+    )
+    view.node_memory[node] = memory
+    view.node_system[node] = SystemPerformanceProfile(
+        accelerator=AcceleratorMetrics(
+            vendor="amd",
+            vram_total_bytes=Memory.from_gb(0.5).in_bytes,
+            gtt_total_bytes=Memory.from_gb(122).in_bytes,
+        )
+    )
+    view.node_resources[node] = NodeResources(
+        backends=frozenset({"llama_server", "llama_server-vulkan"})
+    )
+    running = _single_node_instance(
+        "strix",
+        model_card=_card().model_copy(update={"storage_size": Memory.from_gb(50)}),
+        resolved_backend="llama_server-vulkan",
+    )
+    runner = next(iter(running.shard_assignments.runner_to_shard))
+    api.state = api.state.model_copy(
+        update={
+            "instances": {running.instance_id: running},
+            "runners": {runner: RunnerReady()},
+        }
+    )
+    seen: list[tuple[Memory, Memory]] = []
+
+    async def _load(_model_id: object) -> ModelCard:
+        return _card()
+
+    def _record(
+        command: PlaceInstance,
+        *,
+        node_memory: dict[NodeId, MemoryUsage],
+        node_vram: dict[NodeId, Memory],
+        **kwargs: object,
+    ) -> dict[InstanceId, MlxRingInstance]:
+        seen.append((node_memory[node].ram_available, node_vram[node]))
+        raise placement_module.PlacementError("no")
+
+    monkeypatch.setattr(ModelCard, "load", staticmethod(_load))
+    monkeypatch.setattr(api_main, "get_instance_placements", _record)
+
+    response = TestClient(api.app).get(
+        "/instance/previews", params={"model_id": str(_MODEL_ID)}
+    )
+
+    assert response.status_code == 200
+    reserved_memory, reserved_vram = reserved_placement_inputs(
+        view.node_system,
+        view.node_memory,
+        view.node_resources,
+        api.state.instances,
+        unreflected=frozenset(),
+    )
+    assert set(seen) == {(reserved_memory[node].ram_available, reserved_vram[node])}
+    # The model is loaded but its pages are cached, so observed memory looks free.
+    observed = usable_vram_by_node(
+        view.node_system,
+        view.node_resources,
+        node_memory=view.node_memory,
+        current_instances=api.state.instances,
+    )
+    assert reserved_vram[node] < observed[node]
 
 
 async def test_preview_names_missing_hardware_as_compatibility_detail(

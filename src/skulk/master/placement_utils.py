@@ -63,7 +63,15 @@ from skulk.shared.types.profiling import (
 )
 from skulk.shared.types.topology import Cycle, RDMAConnection, SocketConnection
 from skulk.shared.types.worker.instances import Instance, InstanceId, LlamaRpcInstance
-from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
+from skulk.shared.types.worker.runners import (
+    RunnerId,
+    RunnerLoaded,
+    RunnerReady,
+    RunnerRunning,
+    RunnerStatus,
+    RunnerWarmingUp,
+    ShardAssignments,
+)
 from skulk.shared.types.worker.shards import (
     CfgShardMetadata,
     PipelineShardMetadata,
@@ -797,6 +805,99 @@ def reserve_system_ram_usage(
         )
         for node_id, usage in node_memory.items()
     }
+
+
+def unloaded_placements(
+    placements: Mapping[InstanceId, Instance],
+    runners: Mapping[RunnerId, RunnerStatus],
+) -> frozenset[InstanceId]:
+    """Return the placements that observed memory cannot fully reflect yet.
+
+    Args:
+        placements: Placements already admitted, keyed by instance ID.
+        runners: Current runner states.
+
+    Returns:
+        IDs of placements with a runner that has not reported loaded or beyond.
+    """
+    loaded = (RunnerLoaded, RunnerWarmingUp, RunnerReady, RunnerRunning)
+    return frozenset(
+        instance_id
+        for instance_id, instance in placements.items()
+        if not all(
+            isinstance(runners.get(runner_id), loaded)
+            for runner_id in instance.shard_assignments.runner_to_shard
+        )
+    )
+
+
+def reserved_placement_inputs(
+    node_system: Mapping[NodeId, SystemPerformanceProfile],
+    node_memory: Mapping[NodeId, MemoryUsage],
+    node_resources: Mapping[NodeId, NodeResources],
+    placements: Mapping[InstanceId, Instance],
+    *,
+    unreflected: AbstractSet[InstanceId],
+    package_needs: Mapping[RunnerId, int] | None = None,
+) -> tuple[dict[NodeId, MemoryUsage], dict[NodeId, Memory]]:
+    """Return node memory and usable GPU memory net of admitted placements.
+
+    The master admits against these figures, and the API must preview against
+    the same ones: a unified-memory GPU draws on system RAM, so a preview from
+    observed RAM alone offers machines the master then refuses.
+
+    System RAM is reserved first and the GPU pool derived from what is left,
+    so a unified-memory APU's host-RAM share reflects the reservation too.
+    The discrete-VRAM reservation is applied on top.
+
+    Args:
+        node_system: Per-node accelerator telemetry.
+        node_memory: Per-node system-memory telemetry.
+        node_resources: Per-node backend and engine telemetry.
+        placements: Placements already admitted, keyed by instance ID.
+        unreflected: Placements whose memory telemetry cannot show yet.
+        package_needs: Measured engine-package memory needs by runner.
+
+    Returns:
+        Reserved system memory and usable GPU memory, each keyed by node.
+    """
+    unified_nodes = unified_memory_gpu_node_ids(
+        node_system, node_resources, node_memory=node_memory
+    )
+    vram_membership = usable_vram_by_node(
+        node_system, node_resources, node_memory=node_memory
+    )
+    gb10_nodes = gb10_node_ids(node_system, node_memory)
+    carve_first_nodes = carve_first_gpu_node_ids(
+        node_system, node_resources, node_memory=node_memory
+    )
+
+    def reserved(*, gb10_pool_input: bool) -> dict[NodeId, MemoryUsage]:
+        return reserve_system_ram_usage(
+            node_memory,
+            placements,
+            vram_membership,
+            unified_memory_gpu_nodes=unified_nodes,
+            carve_first_nodes=carve_first_nodes,
+            unreflected=unreflected,
+            gb10_nodes=gb10_nodes,
+            gb10_pool_input=gb10_pool_input,
+            node_resources=node_resources,
+            package_needs=package_needs,
+        )
+
+    memory = reserved(gb10_pool_input=False)
+    # A GB10's pool charges the OS headroom itself, so it is derived from
+    # the figure that leaves the headroom out (see gb10_pool_input).
+    pool_memory = reserved(gb10_pool_input=True) if gb10_nodes else memory
+    vram = usable_vram_by_node(
+        node_system,
+        node_resources,
+        node_memory=pool_memory,
+        current_instances=placements,
+        package_needs=package_needs,
+    )
+    return memory, vram
 
 
 def gb10_node_ids(

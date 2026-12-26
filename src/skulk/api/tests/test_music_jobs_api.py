@@ -113,7 +113,7 @@ async def test_mount_preflight_accepts_ready_music_without_qualification(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources=resources,
@@ -185,7 +185,7 @@ async def test_strix_vulkan_claim_prepares_gpu_variant_before_placement(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: initial},
@@ -267,7 +267,7 @@ async def test_cuda_claim_prepares_exact_host_gpu_variant(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: initial},
@@ -442,7 +442,7 @@ async def test_dedicated_cuda_wheel_checks_compiled_sm_without_qualification(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: resources},
@@ -504,7 +504,7 @@ async def test_strix_vulkan_preparation_failure_uses_signed_cpu_fallback(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: resources},
@@ -570,7 +570,7 @@ async def test_mount_preflight_rejects_weights_only_system_memory_fit(
     api: Any = object.__new__(API)
     api._store_client = None
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: NodeResources(
@@ -619,7 +619,7 @@ async def test_mount_preflight_uses_ordered_preparation_resources(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: stale},
@@ -663,7 +663,7 @@ async def test_music_place_dry_run_uses_ordered_preparation_resources(
     api: Any = object.__new__(API)
     api._store_client = None
     api.state = SimpleNamespace(
-        topology=Topology(), instances={}, node_network={}, downloads={},
+        topology=Topology(), runners={}, instances={}, node_network={}, downloads={},
         model_engine_orders={}, engine_package_needs={},
     )
 
@@ -740,7 +740,7 @@ async def test_mount_preflight_uses_vram_for_gpu_music(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: resources},
@@ -1083,7 +1083,7 @@ def test_music_output_source_tracks_only_live_local_jobs(
     api = _api(tmp_path, monkeypatch)
     instance_id = InstanceId()
     worker_node = NodeId("worker-node")
-    api.state = SimpleNamespace(instances={
+    api.state = SimpleNamespace(runners={}, instances={
         instance_id: SimpleNamespace(
             shard_assignments=SimpleNamespace(node_to_runner={worker_node: object()})
         )
@@ -1531,7 +1531,7 @@ async def test_windows_public_music_mounts_prepare_ordinary_and_exact_routes(
     api.paused_ev = anyio.Event()
     api.state = SimpleNamespace(
         topology=topology,
-        instances={},
+        runners={}, instances={},
         instance_failures=(),
         node_network={},
         downloads={},
@@ -1668,7 +1668,7 @@ async def test_platform_specific_cuda_sm_targets_do_not_bleed_across_os(
     api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
-        topology=topology, instances={}, engine_package_needs={}
+        topology=topology, instances={}, runners={}, engine_package_needs={}
     )
     api._telemetry_view = SimpleNamespace(
         node_resources={node: resources},
@@ -1831,6 +1831,7 @@ async def test_windows_unified_igpu_reservations_and_unmeasured_discrete_refusal
     api.state = SimpleNamespace(
         topology=topology,
         instances={existing_instance.instance_id: existing_instance},
+        runners={},
         instance_failures=(),
         node_network={},
         downloads={},
