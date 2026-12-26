@@ -10,6 +10,9 @@ This project records release notes here and mirrors public-facing notes in
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
+- When the browser does not allow the microphone, the button in Chat says why.
+  It was greyed out without a reason, which is what most people saw: browsers
+  only allow it over HTTPS or on `localhost`.
 
 ## [2.6.0] - 2026-12-22
 

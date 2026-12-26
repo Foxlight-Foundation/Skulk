@@ -610,9 +610,9 @@ export function ChatForm({
       || (!isVoiceCatalogLoading && voiceOptions.length > 0)
     ),
   );
-  const transcriptionReady = Boolean(
-    selectedTranscriptionId && browserRecordingAvailable,
-  );
+  // The button stays usable when the browser refuses recording, so pressing it
+  // says why. A plain HTTP address, the usual way in, is one such case.
+  const transcriptionReady = Boolean(selectedTranscriptionId);
   const canSpeakDraft = speechReady && message.trim().length > 0
     && !isStartingRecording && !isRecording && !isTranscribing;
   const displayVoiceError = mediaError ?? voiceError;
