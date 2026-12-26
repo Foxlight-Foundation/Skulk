@@ -82,8 +82,9 @@ def _usable_sampling(params: TextGenerationTaskParams) -> TextGenerationTaskPara
             limit = "0 or more" if highest == math.inf else "between 0 and 1"
             raise RequestRefusedError(f"{name} must be {limit}, got {value}")
     update: dict[str, object] = {}
-    if params.seed is not None and params.seed < 0:
-        # Other servers read a negative seed as "any"; MLX takes only 0 and up.
+    if params.seed is not None and not 0 <= params.seed < 2**64:
+        # Other servers read a negative seed as "any"; MLX takes only 64 bits
+        # from 0 up. A seed sent as text can also be larger than that.
         update["seed"] = params.seed % 2**64
     if params.top_k is not None and params.top_k >= _TOP_K_CEILING:
         update["top_k"] = 0
