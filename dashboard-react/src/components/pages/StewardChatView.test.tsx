@@ -197,6 +197,36 @@ const READY: StewardStatusFixture = {
 };
 
 describe('StewardChatView', () => {
+  it('downloads the model list once while the same models stay ready', async () => {
+    const instance = (modelId: string, instanceId: string): InstanceCardData => ({
+      instanceId, modelId, status: 'ready',
+    } as InstanceCardData);
+    stubFetch({ status: READY });
+    const inner = globalThis.fetch;
+    let catalogDownloads = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/models') catalogDownloads += 1;
+      return inner(input, init);
+    });
+    const show = (instances: InstanceCardData[]) => act(async () => {
+      root?.render(
+        <Provider store={store}>
+          <ThemeProvider theme={darkTheme}><StewardChatView readyInstances={instances} /></ThemeProvider>
+        </Provider>,
+      );
+    });
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    // The app passes a new, equal array on every one-second cluster poll.
+    for (let poll = 0; poll < 5; poll += 1) await show([instance('org/a', 'one'), instance('org/b', 'two')]);
+    await show([instance('org/b', 'two'), instance('org/a', 'one')]);
+    expect(catalogDownloads).toBe(1);
+
+    await show([instance('org/a', 'one'), instance('org/c', 'three')]);
+    expect(catalogDownloads).toBe(2);
+  });
+
   it('continues Skulk voice discovery after an unusable speech model', async () => {
     const model = (id: string): ModelInfo => ({
       id,

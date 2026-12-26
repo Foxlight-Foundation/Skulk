@@ -289,14 +289,18 @@ function useStewardController({ readyInstances = EMPTY_INSTANCES }: StewardChatV
     if (requestConversationRef.current && requestConversationRef.current !== conversationId) handleCancel();
   }, [conversationId, handleCancel, stopSpeechPlayback]);
 
+  // The app rebuilds its instance list on every cluster poll. Follow the ready
+  // models themselves, so an unchanged cluster never downloads the catalog again.
+  const readyModelKey = JSON.stringify([...new Set(
+    readyInstances
+      .filter((instance) => instance.status === 'ready' || instance.status === 'running')
+      .map((instance) => instance.modelId),
+  )].sort());
+
   useEffect(() => {
     const controller = new AbortController();
     setSpeechError(null);
-    const readyModelIds = new Set(
-      readyInstances
-        .filter((instance) => instance.status === 'ready' || instance.status === 'running')
-        .map((instance) => instance.modelId),
-    );
+    const readyModelIds = new Set(JSON.parse(readyModelKey) as string[]);
     void fetch('/models', { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(`Model discovery failed with HTTP ${response.status}.`);
@@ -329,7 +333,7 @@ function useStewardController({ readyInstances = EMPTY_INSTANCES }: StewardChatV
         );
       });
     return () => controller.abort();
-  }, [readyInstances, t]);
+  }, [readyModelKey, t]);
 
   const createSpeechQueue = useCallback((): SpeechSentenceQueue | null => {
     if (!speechModel || !speechVoice) return null;

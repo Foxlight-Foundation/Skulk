@@ -10,6 +10,11 @@ This project records release notes here and mirrors public-facing notes in
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
+- An open dashboard no longer downloads the whole model list about once a
+  second. Each open tab used roughly 2 MB per second and kept Skulk busy.
+- Find Models says it is loading, or that the list could not be loaded, instead
+  of "No models match your search".
+- On a phone, Chat opens on the conversation instead of the history panel.
 
 ## [2.6.0] - 2026-12-22
 
