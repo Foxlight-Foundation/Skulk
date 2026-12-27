@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Final, Self, cast
+from typing import TYPE_CHECKING, Final, Self, cast
 
 import anyio
 import psutil
@@ -30,7 +30,10 @@ from pydantic import PositiveInt, ValidationError
 
 import skulk.routing.topics as topics
 from skulk.api.library_transfer import peer_library_source
-from skulk.api.main import API
+
+if TYPE_CHECKING:
+    from skulk.api.main import API
+    from skulk.store.library_host import LibraryHost
 from skulk.connectivity.local_network import (
     check_local_network_access,
     local_network_denied_message,
@@ -136,7 +139,6 @@ from skulk.store.installed_cards import (
     store_installed_records,
 )
 from skulk.store.library_choice import LibraryChoice
-from skulk.store.library_host import LibraryHost
 from skulk.store.model_store import ModelStore
 from skulk.store.model_store_client import ModelStoreClient, ModelStoreDownloader
 from skulk.store.model_store_server import ModelStoreServer
@@ -1144,7 +1146,7 @@ class Node:
     election: Election  # Every node participates in election, as we do want a node to become master even if it isn't a master candidate if no master candidates are present.
     election_result_receiver: Receiver[ElectionResult]
     master: Master | None
-    api: API | None
+    api: "API | None"
 
     node_id: NodeId
     skulk_config: SkulkConfig | None
@@ -1164,7 +1166,7 @@ class Node:
     zenoh_peer_sampler: ZenohPeerSampler | None = None
     # Owns the Sovereign Library when this computer holds it. It outlives the
     # API's tasks and is independent of the Model Store.
-    library_host: LibraryHost | None = None
+    library_host: "LibraryHost | None" = None
     _tg: TaskGroup = field(init=False, default_factory=TaskGroup)
     _artifact_inventory_trigger_sender: Sender[None] = field(init=False)
     _artifact_inventory_trigger_receiver: Receiver[None] = field(init=False)
@@ -1455,8 +1457,10 @@ class Node:
         else:
             download_coordinator = None
 
-        library_host: LibraryHost | None = None
+        library_host: "LibraryHost | None" = None
         if args.spawn_api:
+            from skulk.api.main import API
+
             api = API(
                 node_id,
                 port=args.api_port,
@@ -1509,6 +1513,8 @@ class Node:
             api = None
 
         if api is not None:
+            from skulk.store.library_host import LibraryHost
+
             api.set_model_store(store_server.store if store_server else None)
             library_host = LibraryHost(
                 SKULK_DATA_HOME / "preservation",

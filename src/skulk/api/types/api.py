@@ -1,13 +1,15 @@
 import re
 import time
 from collections.abc import Generator
-from typing import Annotated, Any, Literal, cast, final
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, final
 from uuid import uuid4
 
 from pydantic import UUID4, BaseModel, ConfigDict, Field, JsonValue, field_validator
 
-from skulk.provisioning.mlx_video import NativeVideoFeature, published_video_features
 from skulk.shared.backends import engine_of
+
+if TYPE_CHECKING:
+    from skulk.provisioning.mlx_video import NativeVideoFeature
 from skulk.shared.models.capabilities import ResolvedCapabilityProfile
 from skulk.shared.models.image import ImageCardConfig
 from skulk.shared.models.memory_estimate import (
@@ -1120,7 +1122,12 @@ class VideoCapabilitySection(BaseModel):
         ltx = model_card.family == "ltx-2.5"
         engines = {engine_of(backend) for backend in model_card.placement.compatible_backends}
         native_only = ltx and engines == {"mlx_video"}
-        native_features = published_video_features() if "mlx_video" in engines else frozenset[NativeVideoFeature]()
+        if "mlx_video" in engines:
+            from skulk.provisioning.mlx_video import published_video_features
+
+            native_features: frozenset[NativeVideoFeature] = published_video_features()
+        else:
+            native_features = frozenset()
         def companion_modes(kind: VideoCompanionKind, name: str) -> list[VideoModeName]:
             return cast("list[VideoModeName]", [mode.value for mode in config.modes if mode in (VideoMode.TextToAudioVideo, VideoMode.FramesToAudioVideo) and any(item.kind is kind and item.name == name and item.supports_mode(mode) for item in config.companions)])
 

@@ -6,14 +6,16 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import aclosing
 from pathlib import Path
-from typing import Final, final
+from typing import TYPE_CHECKING, Final, final
 from urllib.parse import quote
 
 import httpx
 from loguru import logger
 
-from skulk.api.sovereign import LibraryExport
 from skulk.api.types import LibraryExportRequest, LibraryExportResponse
+
+if TYPE_CHECKING:
+    from skulk.api.sovereign import LibraryExport
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.state import State
