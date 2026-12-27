@@ -1030,6 +1030,16 @@ class VisionEncoder:
                 self._source_repository, source_revision
             )
         )
+        # The compiler names the model's own repository as its processor source.
+        # Those settings are already in the local copy. Treating them as a
+        # separate repository downloaded the whole model again on the first
+        # picture, then read the result in Kimi's format.
+        self._processor_repo = (
+            None
+            if config.processor_repo == str(self._source_repository)
+            and config.processor_revision in (None, source_revision)
+            else config.processor_repo
+        )
         self._main_model_path = (
             build_model_path(model_id, source_revision)
             if artifact_root is None
@@ -1170,7 +1180,7 @@ class VisionEncoder:
                 projector_cls, model_config, vision_config, text_config
             )
 
-        if self._config.processor_repo and not self._bundled_qwen35:
+        if self._processor_repo is not None:
             self._load_weights_from_separate_repo(config)
         else:
             self._load_weights_from_model_repo(config)
@@ -1209,12 +1219,15 @@ class VisionEncoder:
             self._processor_loaded = True
             return
 
-        processor_repo = self._config.processor_repo
-        repo = processor_repo or str(self._model_path)
+        processor_repo = self._processor_repo
+        # A card that names its own repository means the main copy, even when
+        # its vision weights come from another repository.
+        local_path = (
+            self._main_model_path if self._config.processor_repo else self._model_path
+        )
+        repo = processor_repo or str(local_path)
         processor_revision = (
-            self._source_revision
-            if processor_repo == str(self._source_repository)
-            else self._config.processor_revision
+            self._config.processor_revision if processor_repo is not None else None
         )
         loader_options: dict[str, object] = (
             {"revision": processor_revision} if processor_revision is not None else {}
@@ -1474,7 +1487,7 @@ class VisionEncoder:
         assert self._processor is not None
         processor_kwargs = processor_kwargs or {}
 
-        if self._config.processor_repo and not self._bundled_qwen35:
+        if self._processor_repo is not None:
             processed = self._processor.preprocess(
                 [{"type": "image", "image": img} for img in pil_images],
                 return_tensors="np",

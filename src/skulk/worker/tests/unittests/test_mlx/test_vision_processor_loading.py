@@ -547,34 +547,57 @@ def test_bundled_qwen35_uses_staged_processor_and_native_grid(
     assert counts == [64]
 
 
-def test_registry_qwen35_keeps_catalog_processor_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("weights_repo", ["example/model", "example/vision-weights"])
+def test_own_processor_repository_reads_the_local_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, weights_repo: str
 ) -> None:
-    """Normal catalog cards must retain the existing image processor path."""
-    repo = ModelId("example/qwen")
-    revision = "a" * 40
+    """A card naming its own repository must not download the model again.
 
-    def staged(*_args: object, **_kwargs: object) -> Path:
-        return tmp_path
+    Catalog cards for MLX picture models name themselves as the processor
+    source. Skulk looked that up online, fetched every weight file, and then
+    read the result in the separate-processor format, so pictures failed.
+    """
+    repo = ModelId("example/model")
+    revision = "a" * 40
+    local = tmp_path / "model"
+    local.mkdir()
+    (local / "config.json").write_text('{"model_type":"qwen3_5"}')
+
+    def staged(model_id: ModelId, *_args: object, **_kwargs: object) -> Path:
+        return local if model_id == repo else tmp_path / "weights"
+
+    class _Processor:
+        def __call__(
+            self, *, images: list[Image.Image], return_tensors: str
+        ) -> dict[str, object]:
+            assert return_tensors == "np"
+            return {
+                "pixel_values": np.zeros((16, 8), dtype=np.float32),
+                "image_grid_thw": np.array([[1, 4, 4]]),
+            }
+
+    def load_local(name: str, **options: object) -> _Processor:
+        assert name == str(local)
+        assert options == {}
+        return _Processor()
 
     monkeypatch.setattr(vision_module, "build_model_path", staged)
-    config = VisionCardConfig(
-        model_type="qwen3_5",
-        weights_repo=str(repo),
-        processor_repo=str(repo),
-        processor_revision=revision,
+    monkeypatch.setattr(vision_module, "load_image_processor", load_local)
+    encoder = VisionEncoder(
+        VisionCardConfig(
+            model_type="qwen3_5",
+            weights_repo=weights_repo,
+            weights_revision=revision,
+            processor_repo=str(repo),
+            processor_revision=revision,
+        ),
+        repo,
+        revision,
+        repo,
     )
-    assert config.has_bundled_qwen35_processor(repo, revision)
-    (tmp_path / "config.json").write_text('{"model_type":"qwen3_5"}')
 
-    processor = _FakeImageProcessor()
+    _, grid, counts = encoder.preprocess_images([Image.new("RGB", (64, 64))])
 
-    def load_catalog(name: str, **options: object) -> _FakeImageProcessor:
-        assert name == str(repo)
-        assert options == {"revision": revision}
-        return processor
-
-    monkeypatch.setattr(vision_module, "load_image_processor", load_catalog)
-    encoder = VisionEncoder(config, repo, revision, repo)
-    encoder.ensure_processor_loaded()
-    assert encoder.processor is processor
+    assert grid is not None
+    assert grid.tolist() == [[1, 4, 4]]
+    assert counts == [4]
