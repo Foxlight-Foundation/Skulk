@@ -1029,6 +1029,50 @@ def get_eos_token_ids_for_model(model_id: ModelId) -> list[int] | None:
     return None
 
 
+def publisher_eos_token_ids(model_path: Path) -> list[int]:
+    """Read every token the publisher says ends a reply.
+
+    The tokenizer itself names only one such token. Many chat models end a turn
+    with a different one and list it in ``generation_config.json`` or
+    ``config.json``. Without it the marker appears in the reply and the model
+    writes past its own answer.
+
+    Args:
+        model_path: Local model directory.
+
+    Returns:
+        The listed token ids, or an empty list when none can be read.
+    """
+
+    def settings(name: str) -> dict[str, object]:
+        try:
+            loaded = cast(
+                object, json.loads((model_path / name).read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            return {}
+        return cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+
+    config = settings("config.json")
+    text_config = config.get("text_config")
+    for source in (
+        settings("generation_config.json"),
+        config,
+        # Picture models keep their language settings one level down.
+        cast(dict[str, object], text_config) if isinstance(text_config, dict) else {},
+    ):
+        listed = source.get("eos_token_id")
+        values = cast(list[object], listed) if isinstance(listed, list) else [listed]
+        token_ids = [
+            value
+            for value in values
+            if isinstance(value, int) and not isinstance(value, bool)
+        ]
+        if token_ids:
+            return token_ids
+    return []
+
+
 def load_tokenizer_for_model_id(
     model_id: ModelId,
     model_path: Path,
@@ -1058,7 +1102,14 @@ def load_tokenizer_for_model_id(
             that the card or caller has declined.
     """
     model_id_lower = model_id.lower()
-    eos_token_ids = get_eos_token_ids_for_model(model_id)
+    # Both sources only ever add a place to stop. The names below also cover
+    # conversions that lost the publisher's list.
+    listed_stops = publisher_eos_token_ids(model_path)
+    known_stops = get_eos_token_ids_for_model(model_id) or []
+    eos_token_ids = [
+        *listed_stops,
+        *(token_id for token_id in known_stops if token_id not in listed_stops),
+    ] or None
     model_card = model_card or get_card(model_id)
     # The caller's permissive default cannot override an explicit card refusal.
     # The family-specific loader executes repository Python without going
