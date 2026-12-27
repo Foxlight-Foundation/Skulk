@@ -10,6 +10,9 @@ This project records release notes here and mirrors public-facing notes in
 - Models on a Mac stop at every end marker their publisher lists. Skulk read only
   one and knew the rest by model name, so some replies ended in a stray marker
   such as `<turn|>`, and GLM-4.7 was given the markers of a different model.
+- Pictures work on a Mac with more catalog models, including LFM3-VL 2B and
+  Qwen3.8 27B. The first picture downloaded the whole model a second time and
+  then failed with "Vision preprocessing failed".
 - More catalog models can be started from a saved Sovereign copy, such as Qwen3
   4B and 14B. Skulk refused them because their cards were marked as bringing
   their own code, although none of them has any, or because of how the card
