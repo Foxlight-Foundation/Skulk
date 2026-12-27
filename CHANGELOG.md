@@ -7,6 +7,9 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Pictures work on a Mac with more catalog models, including LFM3-VL 2B and
+  Qwen3.8 27B. The first picture downloaded the whole model a second time and
+  then failed with "Vision preprocessing failed".
 - More catalog models can be started from a saved Sovereign copy, such as Qwen3
   4B and 14B. Skulk refused them because their cards were marked as bringing
   their own code, although none of them has any, or because of how the card
