@@ -7,6 +7,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model runs its own code only when that code is among its listed files. Before,
+  a model added from Hugging Face could make Skulk fetch code from another
+  repository while starting. Models that only mention code, such as Phi-3.5 and
+  Phi-4 mini, now load instead of stopping on a missing file.
 - Pictures work on a Mac with more catalog models, including LFM3-VL 2B and
   Qwen3.8 27B. The first picture downloaded the whole model a second time and
   then failed with "Vision preprocessing failed".

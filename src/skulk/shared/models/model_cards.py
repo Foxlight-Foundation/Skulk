@@ -4300,6 +4300,30 @@ class ModelCard(CamelCaseModel):
         """Return the upstream repository independently of the artifact alias."""
         return self.source_repository or self.model_id
 
+    @property
+    def lists_repository_code(self) -> bool:
+        """Whether the card's files can include Python from its repository.
+
+        A card with a file list names every file Skulk downloads. When none of
+        them is Python there is no code to allow, so an engine that still asks
+        for some would be fetching it online at launch, unlisted and unseen.
+        Cards without a list download the repository's Python files.
+        """
+        return self.artifact_bundle is None or any(
+            item.path.lower().endswith(".py") for item in self.artifact_bundle.files
+        )
+
+    @property
+    def runs_repository_code(self) -> bool:
+        """Whether an engine may run Python that belongs to this model.
+
+        ``trust_remote_code`` alone is not enough: many cards carry it only
+        because the publisher's settings mention code. Passing it on without
+        the files makes the loader look elsewhere for them, which either
+        reaches other repositories or stops a model that loads fine without.
+        """
+        return self.trust_remote_code and self.lists_repository_code
+
     def external_video_companions(self) -> tuple[tuple[str, str], ...]:
         """The separate repositories this card's video companions come from.
 

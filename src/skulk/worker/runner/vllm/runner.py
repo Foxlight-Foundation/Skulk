@@ -1192,7 +1192,7 @@ class Runner(ServedConcurrentDispatch):
             port,
             n_ctx,
             self._gpu_memory_share(model_dir, n_ctx),
-            self.shard_metadata.model_card.trust_remote_code,
+            self.shard_metadata.model_card.runs_repository_code,
             self._admission_bound,
             spec_method=(
                 card_runtime.vllm_spec_method if card_runtime is not None else None

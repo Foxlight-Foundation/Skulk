@@ -176,7 +176,11 @@ def _filter_config(cls: type, d: JsonDict) -> JsonDict:
 
 
 def _load_mlx_vlm_image_processor_from_pretrained(
-    proc_mod: object, repo: str, revision: str | None = None
+    proc_mod: object,
+    repo: str,
+    revision: str | None = None,
+    *,
+    repository_code: bool = True,
 ) -> _ImageProcessorProtocol | None:
     """Load an MLX-VLM processor via ``from_pretrained`` and extract its image processor.
 
@@ -209,7 +213,7 @@ def _load_mlx_vlm_image_processor_from_pretrained(
                 )
                 loader_options: dict[str, object] = {}
                 if supports_trust_remote_code:
-                    loader_options["trust_remote_code"] = True
+                    loader_options["trust_remote_code"] = repository_code
                 if revision is not None:
                     loader_options["revision"] = revision
                 processor = from_pretrained(repo, **loader_options)
@@ -1020,6 +1024,7 @@ class VisionEncoder:
         artifact_root: str | None = None,
         *,
         custom_checkpoint: bool = False,
+        repository_code: bool = True,
     ):
         self._config = config
         self._source_revision = source_revision
@@ -1040,6 +1045,9 @@ class VisionEncoder:
             and config.processor_revision in (None, source_revision)
             else config.processor_repo
         )
+        # A separate processor repository is named and pinned by the card
+        # itself. Otherwise only code among the card's listed files may run.
+        self._repository_code = repository_code or self._processor_repo is not None
         self._main_model_path = (
             build_model_path(model_id, source_revision)
             if artifact_root is None
@@ -1260,6 +1268,7 @@ class VisionEncoder:
                     proc_mod,
                     repo,
                     processor_revision,
+                    repository_code=self._repository_code,
                 )
                 if image_proc is not None:
                     break
@@ -1274,7 +1283,7 @@ class VisionEncoder:
                     _ImageProcessorProtocol,
                     auto_from_pretrained(
                         repo,
-                        trust_remote_code=True,
+                        trust_remote_code=self._repository_code,
                         **loader_options,
                     ),
                 )
@@ -1785,6 +1794,7 @@ class VisionProcessor:
         artifact_root: str | None = None,
         *,
         custom_checkpoint: bool = False,
+        repository_code: bool = True,
     ):
         self.vision_config = config
         self._encoder = VisionEncoder(
@@ -1794,6 +1804,7 @@ class VisionProcessor:
             source_repository,
             artifact_root,
             custom_checkpoint=custom_checkpoint,
+            repository_code=repository_code,
         )
         self._feature_cache: dict[str, tuple[mx.array, list[int]]] = {}
         self._feature_cache_max = 32

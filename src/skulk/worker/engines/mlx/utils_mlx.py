@@ -696,7 +696,7 @@ def load_mlx_items(
             lazy=True,
             strict=False,
             prefer_vlm=_prefers_native_vlm(card),
-            trust_remote_code=card.trust_remote_code,
+            trust_remote_code=card.runs_repository_code,
         )
         # Eval layers one by one for progress reporting
         try:
@@ -756,6 +756,9 @@ def load_mlx_items(
                 else None
             ),
             custom_checkpoint=bound_instance.bound_shard.model_card.is_custom,
+            repository_code=(
+                bound_instance.bound_shard.model_card.lists_repository_code
+            ),
         )
     else:
         vision_processor = None
@@ -898,7 +901,7 @@ def shard_and_load(
         lazy=True,
         strict=False,
         prefer_vlm=_prefers_native_vlm(shard_metadata.model_card),
-        trust_remote_code=shard_metadata.model_card.trust_remote_code,
+        trust_remote_code=shard_metadata.model_card.runs_repository_code,
     )
     logger.debug(model)
     if hasattr(model, "model") and isinstance(model.model, DeepseekV3Model):  # type: ignore
@@ -985,7 +988,7 @@ def get_tokenizer(model_path: Path, shard_metadata: ShardMetadata) -> TokenizerW
         shard_metadata.model_card.model_id,
         model_path,
         model_card=shard_metadata.model_card,
-        trust_remote_code=shard_metadata.model_card.trust_remote_code,
+        trust_remote_code=shard_metadata.model_card.runs_repository_code,
     )
 
 
@@ -1064,7 +1067,7 @@ def load_tokenizer_for_model_id(
     # The family-specific loader executes repository Python without going
     # through Transformers, so it needs the same decision as that loader.
     trust_remote_code = trust_remote_code and (
-        model_card is None or model_card.trust_remote_code
+        model_card is None or model_card.runs_repository_code
     )
     if "kimi-k2" in model_id_lower and not trust_remote_code:
         raise PermissionError(
