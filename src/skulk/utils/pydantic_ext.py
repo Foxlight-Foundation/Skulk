@@ -28,23 +28,55 @@ from pydantic_core.core_schema import (
 # saved per process startup, zero linecache retention in normal nodes).
 _DOCSTRINGS_LOCK = threading.Lock()
 _DOCSTRINGS_EXTRACTED: set[type[BaseModel]] = set()
+_CLASS_DOCSTRINGS: dict[type[object], dict[str, str]] = {}
+
+
+def _extract_class_docstrings(cls: type[object]) -> dict[str, str]:
+    """Return AST-extracted attribute docstrings for ``cls``, caching per class."""
+    cached = _CLASS_DOCSTRINGS.get(cls)
+    if cached is not None:
+        return cached
+    docstrings = extract_docstrings_from_cls(cls)
+    _CLASS_DOCSTRINGS[cls] = docstrings
+    return docstrings
 
 
 def _populate_lazy_attribute_docstrings(cls: type[BaseModel]) -> None:
-    """Populate missing ``FieldInfo.description`` entries from AST attribute docstrings once."""
+    """Populate missing ``FieldInfo.description`` entries from AST attribute docstrings once.
+
+    Walks ``cls.__mro__`` so inherited fields resolve their docstring from the
+    first class in MRO order that declares the field, matching Pydantic's eager
+    ``use_attribute_docstrings`` inheritance and override precedence.
+    """
     if cls in _DOCSTRINGS_EXTRACTED:
         return
     with _DOCSTRINGS_LOCK:
         if cls in _DOCSTRINGS_EXTRACTED:
             return
-        docstrings = extract_docstrings_from_cls(cls)
-        if docstrings:
-            for field_name, doc in docstrings.items():
-                field_info = cls.model_fields.get(field_name)
-                if field_info is not None and field_info.description is None:
-                    field_info.description = doc
+        bases = [
+            base
+            for base in cls.__mro__
+            if base not in (object, BaseModel, CamelCaseModel, FrozenModel, TaggedModel)
+        ]
+        extracted_any = False
+        for field_name, field_info in cls.model_fields.items():
+            if field_info.description is not None:
+                continue
+            for base in bases:
+                own_annotations = base.__dict__.get("__annotations__")
+                # Stop at the first class in MRO order that declares this field:
+                # an override without a docstring clears the parent description,
+                # matching Pydantic's eager use_attribute_docstrings behavior.
+                if isinstance(own_annotations, dict) and field_name in own_annotations:
+                    if base not in _CLASS_DOCSTRINGS:
+                        extracted_any = True
+                    doc = _extract_class_docstrings(base).get(field_name)
+                    if doc is not None:
+                        field_info.description = doc
+                    break
         _DOCSTRINGS_EXTRACTED.add(cls)
-        linecache.clearcache()
+        if extracted_any:
+            linecache.clearcache()
 
 
 def _lazy_docstrings_json_schema(
