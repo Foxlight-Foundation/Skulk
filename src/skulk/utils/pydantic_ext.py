@@ -1,7 +1,8 @@
 # pyright: reportAny=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
 
-import os
-from typing import Any, Self, get_args
+import linecache
+import threading
+from typing import Any, Self, cast, get_args
 
 import msgspec
 from pydantic import (
@@ -13,6 +14,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic._internal._docs_extraction import extract_docstrings_from_cls
 from pydantic.alias_generators import to_camel
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import core_schema
@@ -21,11 +23,82 @@ from pydantic_core.core_schema import (
     ValidatorFunctionWrapHandler,
 )
 
-# Attribute docstrings populate OpenAPI / JSON-schema descriptions in the API
-# node and docs exporter, but AST-parsing every source file costs ~1.7 s per
-# process at import time. Spawned runner subprocesses never serve OpenAPI, so
-# they opt out via ``SKULK_RUNNER_PROCESS=1``.
-_USE_ATTRIBUTE_DOCSTRINGS: bool = os.environ.get("SKULK_RUNNER_PROCESS") != "1"
+# Attribute docstrings are extracted lazily on the first JSON-schema / OpenAPI
+# call instead of AST-parsing every source file during class creation (~3.5 s
+# saved per process startup, zero linecache retention in normal nodes).
+_DOCSTRINGS_LOCK = threading.Lock()
+_DOCSTRINGS_EXTRACTED: set[type[BaseModel]] = set()
+_CLASS_DOCSTRINGS: dict[type[object], dict[str, str]] = {}
+
+
+def _extract_class_docstrings(cls: type[object]) -> dict[str, str]:
+    """Return AST-extracted attribute docstrings for ``cls``, caching per class."""
+    cached = _CLASS_DOCSTRINGS.get(cls)
+    if cached is not None:
+        return cached
+    docstrings = extract_docstrings_from_cls(cls)
+    _CLASS_DOCSTRINGS[cls] = docstrings
+    return docstrings
+
+
+def _populate_lazy_attribute_docstrings(cls: type[BaseModel]) -> None:
+    """Populate missing ``FieldInfo.description`` entries from AST attribute docstrings once.
+
+    Walks ``cls.__mro__`` so inherited fields resolve their docstring from the
+    first class in MRO order that declares the field, matching Pydantic's eager
+    ``use_attribute_docstrings`` inheritance and override precedence.
+    """
+    if cls in _DOCSTRINGS_EXTRACTED:
+        return
+    with _DOCSTRINGS_LOCK:
+        if cls in _DOCSTRINGS_EXTRACTED:
+            return
+        bases = [
+            base
+            for base in cls.__mro__
+            if base not in (object, BaseModel, CamelCaseModel, FrozenModel, TaggedModel)
+        ]
+        extracted_any = False
+        for field_name, field_info in cls.model_fields.items():
+            if field_info.description is not None:
+                continue
+            for base in bases:
+                own_annotations = base.__dict__.get("__annotations__")
+                # Stop at the first class in MRO order that declares this field:
+                # an override without a docstring clears the parent description,
+                # matching Pydantic's eager use_attribute_docstrings behavior.
+                if isinstance(own_annotations, dict) and field_name in own_annotations:
+                    if base not in _CLASS_DOCSTRINGS:
+                        extracted_any = True
+                    doc = _extract_class_docstrings(base).get(field_name)
+                    if doc is not None:
+                        field_info.description = doc
+                    break
+        _DOCSTRINGS_EXTRACTED.add(cls)
+        if extracted_any:
+            linecache.clearcache()
+
+
+def _lazy_docstrings_json_schema(
+    cls: type[BaseModel],
+    schema: core_schema.CoreSchema,
+    handler: GetJsonSchemaHandler,
+) -> JsonSchemaValue:
+    """Attach lazily-extracted attribute docstrings when rendering JSON Schema / OpenAPI."""
+    _populate_lazy_attribute_docstrings(cls)
+    json_schema = handler(schema)
+    resolved = handler.resolve_ref_schema(json_schema)
+    props = resolved.get("properties")
+    if isinstance(props, dict):
+        props_map = cast(dict[str, object], props)
+        for field_name, field_info in cls.model_fields.items():
+            if field_info.description:
+                key = field_info.serialization_alias or field_info.alias or field_name
+                prop = props_map.get(key) or props_map.get(field_name)
+                if isinstance(prop, dict) and "description" not in prop:
+                    prop_map = cast(dict[str, object], prop)
+                    prop_map["description"] = field_info.description
+    return json_schema
 
 
 class CamelCaseModel(BaseModel):
@@ -38,10 +111,10 @@ class CamelCaseModel(BaseModel):
         validate_by_name=True,
         extra="forbid",
         strict=True,
-        # Include each field's attribute docstring as its JSON-schema description,
-        # so in-code field docs (e.g. on ModelCard) become the published OpenAPI
-        # reference instead of needing a parallel hand-maintained description.
-        use_attribute_docstrings=_USE_ATTRIBUTE_DOCSTRINGS,
+        # Attribute docstrings are extracted lazily on first JSON-schema/OpenAPI
+        # export in __get_pydantic_json_schema__, avoiding ~3.5 s of startup AST
+        # parsing and linecache retention in production nodes and tests.
+        use_attribute_docstrings=False,
         # Build each model's validator and serializer on first use, not when the
         # class is defined. Built eagerly, every class carried its own copy of
         # every nested schema (State inside each event and command), so merely
@@ -49,6 +122,12 @@ class CamelCaseModel(BaseModel):
         # node took 746 MB at startup; deferred, they take about 120 and 200.
         defer_build=True,
     )
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        return _lazy_docstrings_json_schema(cls, core_schema, handler)
 
 
 class FrozenModel(BaseModel):
@@ -58,10 +137,16 @@ class FrozenModel(BaseModel):
         extra="forbid",
         strict=True,
         frozen=True,
-        use_attribute_docstrings=_USE_ATTRIBUTE_DOCSTRINGS,
+        use_attribute_docstrings=False,
         # See CamelCaseModel: schemas are built on first use.
         defer_build=True,
     )
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        return _lazy_docstrings_json_schema(cls, core_schema, handler)
 
 
 class TaggedModel(CamelCaseModel):
