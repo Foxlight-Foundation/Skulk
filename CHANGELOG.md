@@ -7,8 +7,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
-- Pictures work on a Mac with about 20 more catalog models, including Qwen3.8 27B
-  and LFM3-VL 2B. The first picture downloaded the whole model a second time and
+- Pictures work on a Mac with more catalog models, including LFM3-VL 2B and
+  Qwen3.8 27B. The first picture downloaded the whole model a second time and
   then failed with "Vision preprocessing failed".
 - Find in Sovereign answers much faster when the Library is on a slower computer.
   Each search checked the whole model list again.
