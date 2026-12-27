@@ -167,6 +167,7 @@ def _capture(
     composite: bool = False,
     reserved_metadata: bool = False,
     git_files: tuple[str, ...] = (),
+    extra_files: tuple[str, ...] = (),
     mlx_layout: Literal[
         "none",
         "unindexed",
@@ -285,7 +286,7 @@ def _capture(
         (source / NOTICE_PATH).write_bytes(NOTICE)
         if mlx_layout == "none":
             files = ("model.gguf",)
-        for extra in set(git_files) - set(files):
+        for extra in {*git_files, *extra_files} - set(files):
             (source / extra).write_bytes(b"synthetic-extra")
             files += (extra,)
         if vision:
@@ -1663,7 +1664,6 @@ async def test_sovereign_registry_vision_copy_needs_the_current_signed_card(
         card.model_copy(update={"registry_card_id": "card_" + "b" * 52}),
         card.model_copy(update={"is_custom": True}),
         card.model_copy(update={"qualification_only": True}),
-        card.model_copy(update={"trust_remote_code": True}),
         card.model_copy(
             update={
                 "artifact_bundle": card.artifact_bundle.model_copy(
@@ -1821,13 +1821,24 @@ def test_sovereign_registry_copy_refuses_weights_without_sha256(
         )
 
 
-def test_sovereign_registry_copy_never_grants_repository_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gguf_vision", "code_file"),
+    [(False, ""), (True, ""), (False, "sha256"), (False, "git")],
+)
+async def test_sovereign_registry_copy_starts_with_the_code_its_card_signs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gguf_vision: bool,
+    code_file: str,
 ) -> None:
-    """A signed image model that asks for repository code stays refused."""
+    """A signed model marked as bringing code starts, as its download already does."""
+    from dataclasses import replace
+
     from foxlight_model_preservation.archives import verify_archive
     from foxlight_model_preservation.local_host.skulk_link import selection
 
+    from skulk.shared.models.model_cards import ModelCard, ModelId
     from skulk.store import sovereign_library as library
 
     capture = _capture(
@@ -1835,19 +1846,44 @@ def test_sovereign_registry_copy_never_grants_repository_code(
         monkeypatch,
         registry=True,
         owner_bundle=True,
-        gguf_vision=True,
+        gguf_vision=gguf_vision,
+        mlx_layout="unindexed" if code_file else "none",
+        git_files=("modeling.py",) if code_file == "git" else (),
+        extra_files=("modeling.py",) if code_file else (),
         code=True,
     )
     archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
-    with pytest.raises(PreservationError, match="explicit_admission_required"):
-        library.inspect_copy(
-            library.LibraryCopy(
-                capture.store,
-                capture.trust,
-                selection("1" * 64, capture.manifest_id, archive),
-            ),
-            verify_files=False,
-        )
+    model = library.inspect_copy(
+        library.LibraryCopy(
+            capture.store,
+            capture.trust,
+            selection("1" * 64, capture.manifest_id, archive),
+        ),
+        verify_files=True,
+    )
+    assert model.owner_copy is None and model.card.trust_remote_code
+    current = model.card.model_copy(
+        update={"is_custom": False, "registry_card_id": model.placement_id}
+    )
+    signed: list[ModelCard | None] = [current]
+
+    def catalog(_: ModelId) -> ModelCard | None:
+        return signed[0]
+
+    monkeypatch.setattr(library, "get_current_registry_card", catalog)
+    lookup = library.local_store_lookup(ModelStore(tmp_path / "store"))
+    assert library.eligible(lookup, model) and library.approved(model)
+    root = tmp_path / "staging"
+    root.mkdir()
+    folder = await _stage_offer(replace(model, card=current), root)
+    assert (folder / "modeling.py").exists() == bool(code_file)
+
+    # Nothing but the signed card vouches for that code: not a withdrawn one, and
+    # not an owner's own card for the same files.
+    for other in (None, model.card):
+        signed[0] = other
+        assert not library.eligible(lookup, model)
+    assert library.placement_identity(model.card) is None
 
 
 def test_sovereign_registry_copy_still_refuses_a_forged_proof(
