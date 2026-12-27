@@ -7,8 +7,18 @@ tokenizer, so they run in normal CI. They deliberately live in their own module
 regression test placed there would be silently deselected and protect nothing.
 """
 
-from skulk.shared.models.model_cards import ModelId
-from skulk.worker.engines.mlx.utils_mlx import get_eos_token_ids_for_model
+import json
+from pathlib import Path
+
+import pytest
+
+from skulk.shared.models.model_cards import ModelCard, ModelId, ModelTask
+from skulk.shared.types.memory import Memory
+from skulk.worker.engines.mlx import utils_mlx
+from skulk.worker.engines.mlx.utils_mlx import (
+    get_eos_token_ids_for_model,
+    publisher_eos_token_ids,
+)
 
 
 def test_moonlight_eos_includes_im_end() -> None:
@@ -84,3 +94,94 @@ def test_gemma4_stops_on_its_tool_hand_off() -> None:
     plain = _GemmaTokenizer({}, [1, 106])
     stop_on_gemma4_tool_handoff(cast(TokenizerWrapper, cast(object, plain)))
     assert plain.eos_token_ids == [1, 106]
+
+
+@pytest.mark.parametrize(
+    ("generation", "config", "expected"),
+    [
+        ({"eos_token_id": [1, 106, 50]}, {"eos_token_id": 1}, [1, 106, 50]),
+        ({"eos_token_id": 7}, {}, [7]),
+        ({"temperature": 1.0}, {"eos_token_id": [2, 11]}, [2, 11]),
+        (None, {"text_config": {"eos_token_id": 9}}, [9]),
+        ({"eos_token_id": None}, {"eos_token_id": [True, "x"]}, []),
+        (None, None, []),
+    ],
+)
+def test_publisher_stop_list_is_read_from_the_model_files(
+    tmp_path: Path,
+    generation: dict[str, object] | None,
+    config: dict[str, object] | None,
+    expected: list[int],
+) -> None:
+    """The generation settings win, then the model settings, then the text part."""
+    if generation is not None:
+        (tmp_path / "generation_config.json").write_text(json.dumps(generation))
+    if config is not None:
+        (tmp_path / "config.json").write_text(json.dumps(config))
+
+    assert publisher_eos_token_ids(tmp_path) == expected
+
+
+def test_unreadable_settings_leave_the_tokenizer_alone(tmp_path: Path) -> None:
+    """A damaged settings file never stops a model from loading here."""
+    (tmp_path / "generation_config.json").write_text("{")
+    (tmp_path / "config.json").write_text("[]")
+
+    assert publisher_eos_token_ids(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("model_id", "listed", "expected"),
+    [
+        # A Gemma 4 model whose name does not say so.
+        ("mlx-community/Bolt-E4B-4bit", [1, 106, 50], {1, 106, 50}),
+        # The name table holds the ids of GLM-4.7-Flash, a different vocabulary.
+        (
+            "mlx-community/GLM-4.7-4bit",
+            [151329, 151336, 151338],
+            {151329, 151336, 151338, 154820, 154827, 154829},
+        ),
+        ("mlx-community/Plain-4bit", None, None),
+    ],
+)
+def test_loading_a_tokenizer_passes_on_the_publisher_stop_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_id: str,
+    listed: list[int] | None,
+    expected: set[int] | None,
+) -> None:
+    """The stop list must reach the tokenizer, whatever the model is called."""
+
+    class LoadedError(Exception):
+        """Ends the load once the stop list has been seen."""
+
+    seen: list[list[int] | None] = []
+
+    def loader(
+        _path: Path,
+        *,
+        tokenizer_config_extra: dict[str, object],
+        eos_token_ids: list[int] | None,
+    ) -> object:
+        del tokenizer_config_extra
+        seen.append(eos_token_ids)
+        raise LoadedError
+
+    if listed is not None:
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": listed})
+        )
+    monkeypatch.setattr(utils_mlx, "load_tokenizer", loader)
+    card = ModelCard(
+        model_id=ModelId(model_id),
+        storage_size=Memory.from_bytes(1),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    with pytest.raises(LoadedError):
+        utils_mlx.load_tokenizer_for_model_id(card.model_id, tmp_path, model_card=card)
+
+    assert [None if ids is None else set(ids) for ids in seen] == [expected]

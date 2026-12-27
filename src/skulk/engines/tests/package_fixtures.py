@@ -1,5 +1,6 @@
 """Build, sign, install and activate a small real engine package for tests."""
 
+import gzip
 import hashlib
 import io
 import tarfile
@@ -73,12 +74,14 @@ def _sha256(content: bytes) -> str:
 
 def _archive() -> bytes:
     stream = io.BytesIO()
-    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+    with tarfile.open(fileobj=stream, mode="w") as archive:
         info = tarfile.TarInfo("bin/engine")
         info.mode = 0o755
         info.size = len(ENGINE)
         archive.addfile(info, io.BytesIO(ENGINE))
-    return stream.getvalue()
+    # A gzip header carries the time it was written. Fixing it keeps two builds
+    # of the same package identical, whichever second each one falls in.
+    return gzip.compress(stream.getvalue(), mtime=0)
 
 
 def install_test_package(
