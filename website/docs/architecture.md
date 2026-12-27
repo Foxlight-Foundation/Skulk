@@ -1105,6 +1105,8 @@ Model Store lists exact registry matches and eligible text copies signed
 by this Library. **Approve and start** adds the selected custom card to the
 cluster after verifying its files. A different card at the same alias blocks
 the request. Approval cannot grant permission to run repository code.
+A copy of a catalog model needs no such permission: the signed card already covers
+the code in its own files, exactly as when Skulk downloads that model.
 This works on every node of the cluster, Windows included, wherever Model Store
 is hosted.
 

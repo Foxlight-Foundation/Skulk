@@ -100,8 +100,7 @@ def _bundled_vision(card: ModelCard) -> bool:
         return True
     vision, bundle, weights = card.vision, card.artifact_bundle, card.gguf_file
     if (
-        card.trust_remote_code
-        or not card.source_revision
+        not card.source_revision
         or vision is None
         or vision.processor_repo is not None
         or vision.processor_revision is not None
@@ -151,8 +150,12 @@ def _bundled_vision(card: ModelCard) -> bool:
 
 
 def placement_identity(card: ModelCard) -> str | None:
-    """Keep operator authority separate from published registry identities."""
-    if card.qualification_only or card.trust_remote_code:
+    """Keep operator authority separate from published registry identities.
+
+    A signed card is answerable for the code in its exact files, for a saved copy
+    as much as for a download. Nobody has vouched for the code in an owner's copy.
+    """
+    if card.qualification_only or (card.is_custom and card.trust_remote_code):
         return None
     # A pinned GGUF projector is data read by the engine itself, so a signed card
     # needs no more permission for it than for its weights.
@@ -372,17 +375,20 @@ def _matches(record: InstalledCardRecord, model: LibraryModel) -> bool:
 def _git_files(member: ManifestMember, card: ModelCard) -> set[str]:
     """Small signed files named by Git object ID, which staging checks byte for byte.
 
-    Only known configuration and tokenizer files of an MLX or GGUF model qualify.
+    Only known configuration, tokenizer, Python and documentation files qualify.
     Every weight format needs a SHA-256 identity.
     """
     bundle = card.artifact_bundle
-    if bundle is None or member.format not in {"mlx", "gguf"}:
+    if bundle is None or member.format not in {"mlx", "gguf", "safetensors"}:
         return set()
     return {
         item.path
         for item in bundle.files
         if (item.object_id or "").startswith("git-sha1:")
-        and Path(item.path).suffix.lower() in _SMALL_FILE_SUFFIXES
+        and (
+            Path(item.path).suffix.lower() in {".py", ".md", *_SMALL_FILE_SUFFIXES}
+            or Path(item.path).name in {"LICENSE", ".gitattributes"}
+        )
     }
 
 
@@ -473,8 +479,11 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         ):
             raise PreservationError("selection_changed")
         return model
+    # The signed card already covers the code in its own files, and most models
+    # marked as bringing code have none. A picture processor is different: unless
+    # it is a pinned GGUF projector, the engine would look it up online.
     if report.publication != "registry-historical" or (
-        report.requires_code_permission
+        card.vision is not None
         and (card.gguf_file is None or not _bundled_vision(card))
     ):
         raise PreservationError("explicit_admission_required")
