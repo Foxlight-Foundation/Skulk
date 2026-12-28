@@ -7,7 +7,7 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
-## [2.6.1]
+## [2.6.1] - 2026-12-28
 
 - Sovereign can check and save newer OpenFace archives, including large
   models and repositories with nested folders. File verification stays on.
