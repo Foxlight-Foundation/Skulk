@@ -40,6 +40,20 @@ bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
 
+- **negotiation-compatible, no bump** (2026-12-31): the Zenoh data plane's
+  TLS 1.3 links (vendored `zenoh-link-tls`) now build every client and server
+  config from an aws-lc-rs provider whose key-exchange groups put the hybrid
+  post-quantum X25519MLKEM768 first, then X25519, P-256 and P-384, instead of
+  the process-default ring provider (X25519, P-256, P-384). TLS negotiates the
+  group per handshake: two new peers agree on X25519MLKEM768; a new client and
+  an old server, or an old client and a new server, agree on X25519 exactly as
+  before (the new client may take one HelloRetryRequest). Certificates, the
+  key-derived authority, mutual TLS, the access-control policy, protocol ids,
+  framing and the pnet key are unchanged, and `pq_tests.rs` proves all three
+  pairings, so `NETWORK_VERSION` remains v0.0.3. Nodes that build bindings
+  pick this up on their next rebuild; Windows nodes keep classical key
+  exchange until the bindings wheel is republished.
+
 - **wire-neutral** (2026-12-20): local host-side concurrency, memory, and
   build-surface improvements only. `Swarm::spawn_with_peer_count` runs the
   libp2p swarm loop on a dedicated Tokio task with a non-blocking, event- and
