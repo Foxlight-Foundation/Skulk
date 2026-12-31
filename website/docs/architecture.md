@@ -1232,6 +1232,10 @@ See [Model catalog](architecture/model-catalog.md) for custom model cards.
 
 See [Model catalog](architecture/model-catalog.md) for the signed model registry, installed cards and repository-code authorization.
 
+### Post-quantum signatures on the signed feeds
+
+Skulk's signed feeds (the model registry, the capability store and the documents the store's publishers sign) are signed with Ed25519 or ECDSA P-256. To move them to post-quantum signatures without cutting off released Skulk, each signed file gets a sibling `.mldsa` companion carrying ML-DSA-65 signatures, and each feed publishes a policy signed by its offline post-quantum root key, which Skulk embeds. Released versions never fetch these files. A new reader checks them and remembers, per feed, the newest policy it accepted and whether the feed requires post-quantum signatures. Until a feed requires them, a failed check is reported and the classical signature decides; once it does, the check is as binding as the classical one. The verifier lives in `src/skulk/security/`; see the reference for the exact format.
+
 ## API adapters
 
 See [Text inference](architecture/text-inference.md) for the API formats Skulk speaks (OpenAI, Responses, Ollama, Claude).
@@ -1323,6 +1327,7 @@ src/skulk/
 ├── engines/            # engine packages: launch contract, control protocol, inventory, updates, pins, engine orders
 ├── provisioning/       # managed engines; engine package manifests, trust, index and install
 ├── routing/            # libp2p pub/sub topics, event router
+├── security/           # post-quantum companion and policy verification, embedded PQ roots
 ├── shared/             # types, capability resolver, tracing, election
 │   ├── types/          # Pydantic models (events, commands, tasks, chunks, state, diagnostics)
 │   ├── models/         # ModelCard, ResolvedCapabilityProfile, capability resolution

@@ -177,6 +177,7 @@ This starts a Vite dev server on port 3000 with hot reload. The dev server proxi
 - `src/skulk/api/main.py` — FastAPI server (OpenAI, Claude, Ollama API compatibility)
 - `src/skulk/master/` — Master node (placement, election, event sourcing)
 - `src/skulk/recovery/` — Restart recovery: each node's on-disk record of what a cold-started cluster should bring back
+- `src/skulk/security/` — Post-quantum companion and policy verification for the signed feeds; `pq_roots/` holds the embedded offline post-quantum root public keys, which change only with a recorded key ceremony
 - `src/skulk/worker/` — Worker node (inference, runner management, download coordination)
 - `src/skulk/shared/models/video_memory.py` and `src/skulk/worker/runner/mlx_video/memory.py`: shared staged native weight accounting and per-request header/workspace/decode admission. Changes must preserve master/worker agreement, unknown-layout fallback, bounded metadata reads, live-pressure cleanup and immutable engine JSON compatibility.
 - `src/skulk/shared/models/separation.py`: immutable source-separation model metadata. Keep task/section, exact tensor selection, stem ordering and actual transformer geometry aligned with the registry schema. Serving limits and readiness belong to runtime admission.
