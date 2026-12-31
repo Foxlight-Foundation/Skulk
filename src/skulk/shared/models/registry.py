@@ -26,20 +26,11 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from tuf.api.exceptions import DownloadError, DownloadHTTPError
 from tuf.ngclient.fetcher import FetcherInterface
 from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 
-from skulk.security.pq_companion import (
-    MAX_COMPANION_BYTES,
-    MAX_POLICY_BYTES,
-    POLICY_COMPANION_PATH,
-    POLICY_PATH,
-    PqRole,
-    PqRoot,
-    companion_name,
-)
-from skulk.security.pq_feed import PqFeedGuard
+from skulk.security.pq_companion import PqRoot
+from skulk.security.pq_tuf import verify_tuf_companions
 from skulk.shared.models.registry_gguf_metadata import (
     RegistryGgufArtifactMetadata,
     RegistryGgufMetadata,
@@ -779,25 +770,6 @@ StreamedCatalogCard = tuple[
 ]
 
 
-def _fetch_optional(
-    fetcher: FetcherInterface, url: str, max_length: int
-) -> bytes | None:
-    """Fetch a post-quantum file, or None when it is absent or unreachable.
-
-    Absence is a normal state until a feed publishes companions, and a fetch
-    failure counts the same: the feed's policy decides whether it matters.
-    """
-    try:
-        return fetcher.download_bytes(url, max_length)
-    except DownloadHTTPError as error:
-        if error.status_code != 404:
-            logger.debug(f"post-quantum fetch of {url} answered {error.status_code}")
-        return None
-    except DownloadError as error:
-        logger.debug(f"post-quantum fetch of {url} failed: {error}")
-        return None
-
-
 class TufRegistryClient:
     """Load a signed catalog and retain a hash-bound last-known-good copy."""
 
@@ -1046,13 +1018,9 @@ class TufRegistryClient:
     def _verify_post_quantum(self, fetcher: FetcherInterface) -> None:
         """Check the refreshed metadata's ML-DSA companions under the feed policy.
 
-        python-tuf has already verified the classical signatures and written the
-        trusted metadata bytes to `metadata_dir`. Each trusted role file is
-        checked against its served companion (`metadata/<version>.<role>.json.mldsa`). The
-        catalog and every other target are bound to the checked targets
-        metadata by their hashes. A role the policy assigns no keys is skipped,
-        and a companion this client already verified for the same bytes under
-        the same policy version is not fetched again.
+        See `skulk.security.pq_tuf.verify_tuf_companions`. The catalog and
+        every other target are bound to the checked targets metadata by their
+        hashes.
 
         Raises:
             PqRequiredError: The feed requires post-quantum signatures and a
@@ -1062,42 +1030,14 @@ class TufRegistryClient:
         """
         if self._pq_root is None:
             return
-        guard = PqFeedGuard(
-            self._pq_root, self._cache_dir / "pq" / "registry-state.json"
+        verify_tuf_companions(
+            fetcher,
+            root=self._pq_root,
+            state_path=self._cache_dir / "pq" / "registry-state.json",
+            metadata_dir=self._metadata_dir,
+            repository_url=self._base_url,
+            verified=self._pq_verified,
         )
-        decision = guard.accept_policy(
-            _fetch_optional(
-                fetcher, f"{self._base_url}{POLICY_PATH}", MAX_POLICY_BYTES
-            ),
-            _fetch_optional(
-                fetcher, f"{self._base_url}{POLICY_COMPANION_PATH}", MAX_COMPANION_BYTES
-            ),
-        )
-        policy_version = decision.policy.version if decision.policy is not None else 0
-        roles: tuple[PqRole, ...] = ("root", "snapshot", "targets", "timestamp")
-        for role in roles:
-            if not guard.needs_companion(role):
-                continue
-            data = (self._metadata_dir / f"{role}.json").read_bytes()
-            # Every companion is named by its role file's version, the
-            # timestamp's included: `timestamp.json` itself is replaced on
-            # every publication, but `<v>.timestamp.json.mldsa` is written
-            # once, before the timestamp it signs, so a reader can never pair
-            # a new timestamp with an old companion.
-            version = _TrustedTargetsMetadataVersion.model_validate_json(
-                data, strict=False
-            ).signed.version
-            name = f"{version}.{role}.json"
-            memo = (policy_version, name, hashlib.sha256(data).hexdigest())
-            if memo in self._pq_verified:
-                continue
-            companion = _fetch_optional(
-                fetcher,
-                f"{self._base_url}metadata/{companion_name(name)}",
-                MAX_COMPANION_BYTES,
-            )
-            if guard.check(role, name, data, companion).outcome == "verified":
-                self._pq_verified.add(memo)
 
     @staticmethod
     def _stream_catalog_payload(

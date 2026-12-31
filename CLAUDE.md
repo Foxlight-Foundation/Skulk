@@ -1809,10 +1809,10 @@ signed by its offline post-quantum root embedded in `security/pq_roots/`
 keeps a private per-feed state file: the policy version never goes down and
 `required: true` latches forever. While optional, failures are logged and the
 classical signature decides; once required they refuse like a classical
-failure, and the last verified copy keeps serving. The model registry reader
-checks on every refresh, for the Foxlight registry only (another registry URL
-has no embedded post-quantum root); the store and publisher-signed documents
-are not wired yet. Old Skulk never fetches these files, so publishers can add
+failure, and the last verified copy keeps serving. The model registry and
+capability store (including engine trust) readers check on every refresh, for
+Foxlight's feeds only (another URL has no embedded post-quantum root), through
+`security/pq_tuf.py`; publisher-signed documents are not wired yet. Old Skulk never fetches these files, so publishers can add
 them without breaking released readers. Never put ML-DSA keys inside a TUF root
 while released readers would reject them; work lands on
 `initiative/pq-hardening`.
