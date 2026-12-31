@@ -1366,6 +1366,23 @@ def test_a_trust_target_must_be_a_versioned_json_path(
         StoreTrustClient(tmp_path / "trust", trust_target=trust_target)
 
 
+def _sign_pq_metadata(repository: StoreRepository) -> None:
+    """Serve a test companion for each of the repository's current role files."""
+    base = repository.base_url
+    online = pq_fixtures.fixture_key("online")
+    roles = {
+        "root": (repository.embedded_root, pq_fixtures.fixture_key("root"), 1),
+        "targets": (repository.targets.to_bytes(), online, repository.publications),
+        "snapshot": (repository.snapshot.to_bytes(), online, repository.publications),
+        "timestamp": (repository.timestamp.to_bytes(), online, repository.timestamps),
+    }
+    for role, (data, key, version) in roles.items():
+        name = f"{version}.{role}.json"
+        repository.files[f"{base}metadata/{name}.mldsa"] = pq_fixtures.companion(
+            name, data, key
+        )
+
+
 def _pq_store(
     root: Path, *, required: bool, timestamp: bool = True
 ) -> tuple[StoreRepository, StoreTrustClient, Ed25519PrivateKey]:
@@ -1379,24 +1396,7 @@ def _pq_store(
     base = repository.base_url
     repository.files[f"{base}pq/policy.json"] = policy
     repository.files[f"{base}pq/policy.json.mldsa"] = policy_companion
-    online = pq_fixtures.fixture_key("online")
-    roles = {
-        "root": (repository.embedded_root, pq_fixtures.fixture_key("root")),
-        "targets": (repository.targets.to_bytes(), online),
-        "snapshot": (repository.snapshot.to_bytes(), online),
-        "timestamp": (repository.timestamp.to_bytes(), online),
-    }
-    versions = {
-        "root": 1,
-        "targets": repository.publications,
-        "snapshot": repository.publications,
-        "timestamp": repository.timestamps,
-    }
-    for role, (data, key) in roles.items():
-        name = f"{versions[role]}.{role}.json"
-        repository.files[f"{base}metadata/{name}.mldsa"] = pq_fixtures.companion(
-            name, data, key
-        )
+    _sign_pq_metadata(repository)
     manager = root / "manager"
     private_directory(manager)
     embedded = root / "capability_store_root.json"
@@ -1547,3 +1547,18 @@ def test_the_store_policy_is_retained_even_when_a_role_check_fails(
     # The policy was accepted (its floor moved) before the snapshot check
     # failed, so publisher documents are still checked under it.
     assert client.needs_publisher_companion()
+
+
+def test_a_refused_refresh_leaves_the_metadata_as_it_was(tmp_path: Path) -> None:
+    repository, client, publisher = _pq_store(tmp_path, required=True)
+    assert client.load(offline=False).revision == 1
+    metadata = client.cache_dir / "metadata"
+    before = (metadata / "targets.json").read_bytes()
+    # Revision 2 arrives without companions, as a classical forgery would.
+    repository.publish_trust(trust_document(publisher, revision=2))
+    assert client.load(offline=False).revision == 1
+    assert (metadata / "targets.json").read_bytes() == before
+    assert not (client.cache_dir / ".metadata.before-refresh").exists()
+    # Once the genuine companions are served, the update goes through.
+    _sign_pq_metadata(repository)
+    assert client.load(offline=False).revision == 2

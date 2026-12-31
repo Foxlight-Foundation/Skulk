@@ -19,7 +19,9 @@ two checks never race on one feed's state file.
 """
 
 import hashlib
-from collections.abc import Callable, MutableSet
+import shutil
+from collections.abc import Callable, Iterator, MutableSet
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
@@ -152,3 +154,43 @@ def verify_tuf_companions(
     if decision.policy is None or policy_bytes is None or policy_companion is None:
         return None
     return policy_bytes, policy_companion
+
+
+@contextmanager
+def rollback_metadata_on_failure(metadata_dir: Path) -> Iterator[None]:
+    """Undo a refresh's metadata writes when the refresh or its checks fail.
+
+    python-tuf writes newly verified metadata, the root history included,
+    before the post-quantum check runs. Without this, a classically forged
+    root rotation that the check refuses would stay on disk as the client's
+    starting point and keep refusing genuine updates after the attack ends.
+    A copy taken before the refresh is put back on any exception and
+    removed on success.
+
+    A copy found at the start belongs to a refresh that never finished, so
+    it is put back first: the metadata beside it was never accepted. When no
+    metadata existed before the refresh, a failure removes what it wrote, so
+    the next refresh starts from the embedded root again.
+
+    Callers hold their feed's refresh lock around the whole refresh.
+
+    Args:
+        metadata_dir: python-tuf's metadata directory for this feed.
+    """
+    backup = metadata_dir.with_name(f".{metadata_dir.name}.before-refresh")
+    if backup.exists():
+        shutil.rmtree(metadata_dir, ignore_errors=True)
+        backup.rename(metadata_dir)
+    existed = metadata_dir.exists()
+    if existed:
+        shutil.copytree(metadata_dir, backup, symlinks=True)
+    try:
+        yield
+    except BaseException:
+        # With no earlier metadata, the refresh started from the embedded
+        # root; removing what it wrote makes the next one start there again.
+        shutil.rmtree(metadata_dir, ignore_errors=True)
+        if existed:
+            backup.rename(metadata_dir)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
