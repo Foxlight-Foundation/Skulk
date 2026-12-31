@@ -14,6 +14,8 @@ ENTRYPOINT = SOURCE_ROOT / "skulk" / "__main__.py"
 DASHBOARD_DIR = PROJECT_ROOT / "dashboard" / "build"
 RESOURCES_DIR = PROJECT_ROOT / "resources"
 SKULK_SHARED_MODELS_DIR = SOURCE_ROOT / "skulk" / "shared" / "models"
+# The post-quantum feed roots are read through importlib.resources.
+SKULK_PQ_ROOTS_DIR = SOURCE_ROOT / "skulk" / "security" / "pq_roots"
 # The test video engine reads its card from beside its module.
 TEST_VIDEO_CARD = SOURCE_ROOT / "skulk" / "worker" / "runner" / "test_video" / "foxlight--test-video.toml"
 
@@ -28,6 +30,11 @@ if not RESOURCES_DIR.is_dir():
 
 if not SKULK_SHARED_MODELS_DIR.is_dir():
     raise SystemExit(f"Shared model assets are missing: {SKULK_SHARED_MODELS_DIR}")
+
+if not (SKULK_PQ_ROOTS_DIR / "registry.json").is_file() or not (
+    SKULK_PQ_ROOTS_DIR / "store.json"
+).is_file():
+    raise SystemExit(f"Post-quantum feed roots are missing: {SKULK_PQ_ROOTS_DIR}")
 
 block_cipher = None
 
@@ -69,6 +76,7 @@ DATAS: list[tuple[str, str]] = [
     (str(RESOURCES_DIR), "resources"),
     (str(MLX_LIB_DIR), "mlx/lib"),
     (str(SKULK_SHARED_MODELS_DIR), "skulk/shared/models"),
+    (str(SKULK_PQ_ROOTS_DIR), "skulk/security/pq_roots"),
     (str(TEST_VIDEO_CARD), "skulk/worker/runner/test_video"),
     *native_installer_data_files(),
 ]

@@ -234,6 +234,20 @@ The system uses event sourcing for state management:
   - `model_cards.py`: declarative model cards, including optional advanced capability sections; verified/custom catalog maps (`_card_cache`, `_registry_current_cards`, `_offline_catalog_cards`) are backed by `card_store.py:CompactModelCardMap` (OS-managed unnamed temp SQLite with 1 MiB page cache + zlib-compressed JSON + bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU, default 128) so catalog RAM stays O(1) as the registry grows to thousands of cards
   - `capabilities.py`: normalized runtime capability profiles derived from model cards plus conservative family defaults
 
+### Post-quantum feed signatures
+
+`src/skulk/security/` verifies `foxlight-pq-companion-v1` ML-DSA-65 companions
+(`<file>.mldsa`) beside signed feed files and each feed's `pq/policy.json`,
+signed by its offline post-quantum root embedded in `security/pq_roots/`
+(registry and store, ceremony fingerprints pinned by a test). `PqFeedGuard`
+keeps a private per-feed state file: the policy version never goes down and
+`required: true` latches forever. While optional, failures are logged and the
+classical signature decides; once required they refuse like a classical
+failure. Old Skulk never fetches these files, so publishers can add them
+without breaking released readers. Never put ML-DSA keys inside a TUF root
+while released readers would reject them; work lands on
+`initiative/pq-hardening`.
+
 ### Rust Components
 Rust code in `rust/` provides:
 - `networking`: libp2p networking (gossipsub, peer discovery)
