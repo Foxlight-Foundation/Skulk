@@ -67,7 +67,7 @@ jobs:
           PYTHONPATH: src
         run: |
           uv venv --managed-python --python 3.13.13 "$RUNNER_TEMP/inventory-tools"
-          uv pip install --python "$RUNNER_TEMP/inventory-tools/bin/python" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 httpx==0.28.1
+          uv pip install --python "$RUNNER_TEMP/inventory-tools/bin/python" pydantic==2.12.5 msgspec==0.20.0 psutil==7.2.1 packaging==26.0 httpx==0.28.1
           mkdir -m 700 "$RUNNER_TEMP/native-inventory"
           "$RUNNER_TEMP/inventory-tools/bin/python" -B - <<'PY'
           import json, os
@@ -169,7 +169,7 @@ jobs:
       - name: Prepare the supported Core controller and build tools
         run: |
           uv venv --managed-python --python 3.13.13 "$PACKAGE_ROOT/tools"
-          uv pip install --python "$TOOLS_PYTHON" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
+          uv pip install --python "$TOOLS_PYTHON" pydantic==2.12.5 msgspec==0.20.0 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             uv pip install --python "$TOOLS_PYTHON" "foxlight-model-preservation @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@057256bedc170329abb639a62f334343e8068475"
           fi
@@ -348,7 +348,7 @@ jobs:
           PYTHONPATH: src
         run: |
           uv venv --managed-python --python 3.13.13 "$RUNNER_TEMP/publication-tools"
-          uv pip install --python "$RUNNER_TEMP/publication-tools/bin/python" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 httpx==0.28.1
+          uv pip install --python "$RUNNER_TEMP/publication-tools/bin/python" pydantic==2.12.5 msgspec==0.20.0 psutil==7.2.1 packaging==26.0 httpx==0.28.1
           "$RUNNER_TEMP/publication-tools/bin/python" -B -m scripts.verify_demucs_promotion "$RUNNER_TEMP/native-demucs-publication" > "$RUNNER_TEMP/verified-native-wheels.txt"
           test -s "$RUNNER_TEMP/verified-native-wheels.txt"
           while IFS= read -r wheel; do
