@@ -103,6 +103,21 @@ For manual development setup and what the source installer does in detail, see
 to audit a node at any later point, see
 [Node doctor](https://docs.foxlight.ai/skulk/node-doctor/).
 
+## Post-quantum security
+
+Skulk is adding post-quantum protection next to the methods it uses today:
+ML-DSA-65 signatures beside Ed25519, and X25519MLKEM768 key exchange. Our
+target is to finish by mid-February 2027.
+
+- **Users:** update Skulk when the new versions arrive. Paired phones stay
+  paired. Older versions keep working, but they cannot check the new
+  signatures.
+- **Developers:** HTTP API clients and managed-plugin authors have nothing to
+  do. Apps built with the Node & App SDK need its matching release. See the
+  [developer guide](https://developers.foxlight.ai/post-quantum/).
+
+Read [what changes and when](https://foxlight.ai/security/post-quantum/).
+
 ## Why Skulk
 
 Why would you use Skulk over another solution? What does it get you?
