@@ -2835,7 +2835,7 @@ def _pq_served(
         "root": "2.root.json",
         "snapshot": "40.snapshot.json",
         "targets": "41.targets.json",
-        "timestamp": "timestamp.json",
+        "timestamp": "90.timestamp.json",
     }
     for role_name, name in names.items():
         signer = root if role_name == "root" else online
@@ -2911,7 +2911,7 @@ def test_registry_verifies_companions_when_required(
     assert client.load_catalog(registry_model_cards).snapshot_id == "snapshot_1_test"
     assert f"{_PQ_BASE}metadata/41.targets.json.mldsa" in fetched
     # The timestamp role is unassigned, so its companion is never fetched.
-    assert f"{_PQ_BASE}metadata/timestamp.json.mldsa" not in fetched
+    assert f"{_PQ_BASE}metadata/90.timestamp.json.mldsa" not in fetched
     # A second refresh of the same bytes reuses the verified companions.
     fetched.clear()
     client.load_catalog(registry_model_cards)
@@ -2955,7 +2955,7 @@ def test_registry_checks_the_timestamp_when_the_policy_assigns_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served = _pq_served(required=True, timestamp=True)
-    del served[f"{_PQ_BASE}metadata/timestamp.json.mldsa"]
+    del served[f"{_PQ_BASE}metadata/90.timestamp.json.mldsa"]
     client, _ = _pq_client(tmp_path, monkeypatch, served)
     with pytest.raises(RegistryUnavailableError):
         client.load_catalog(registry_model_cards)

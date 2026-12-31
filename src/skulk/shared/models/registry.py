@@ -1048,7 +1048,7 @@ class TufRegistryClient:
 
         python-tuf has already verified the classical signatures and written the
         trusted metadata bytes to `metadata_dir`. Each trusted role file is
-        checked against its served companion (`metadata/<name>.mldsa`). The
+        checked against its served companion (`metadata/<version>.<role>.json.mldsa`). The
         catalog and every other target are bound to the checked targets
         metadata by their hashes. A role the policy assigns no keys is skipped,
         and a companion this client already verified for the same bytes under
@@ -1079,13 +1079,15 @@ class TufRegistryClient:
             if not guard.needs_companion(role):
                 continue
             data = (self._metadata_dir / f"{role}.json").read_bytes()
-            if role == "timestamp":
-                name = "timestamp.json"
-            else:
-                version = _TrustedTargetsMetadataVersion.model_validate_json(
-                    data, strict=False
-                ).signed.version
-                name = f"{version}.{role}.json"
+            # Every companion is named by its role file's version, the
+            # timestamp's included: `timestamp.json` itself is replaced on
+            # every publication, but `<v>.timestamp.json.mldsa` is written
+            # once, before the timestamp it signs, so a reader can never pair
+            # a new timestamp with an old companion.
+            version = _TrustedTargetsMetadataVersion.model_validate_json(
+                data, strict=False
+            ).signed.version
+            name = f"{version}.{role}.json"
             memo = (policy_version, name, hashlib.sha256(data).hexdigest())
             if memo in self._pq_verified:
                 continue
