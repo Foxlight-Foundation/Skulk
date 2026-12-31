@@ -48,7 +48,10 @@ from skulk.security.pq_companion import (
     load_embedded_root,
 )
 from skulk.security.pq_feed import PqCheckResult, PqFeedGuard, PqRollbackError
-from skulk.security.pq_tuf import verify_tuf_companions
+from skulk.security.pq_tuf import (
+    rollback_metadata_on_failure,
+    verify_tuf_companions,
+)
 
 CAPABILITY_STORE_TRUST_URL: Final = "https://skulkapps.foxlight.ai/trust/"
 """TUF repository of the built-in store; metadata and targets live beneath it."""
@@ -298,33 +301,41 @@ class StoreTrustClient:
                 app_user_agent="Skulk capability-store client",
             )
         )
-        updater = Updater(
-            metadata_dir=str(metadata),
-            metadata_base_url=f"{self.base_url}metadata/",
-            target_dir=str(targets),
-            target_base_url=f"{self.base_url}targets/",
-            fetcher=fetcher,
-            # An explicit bootstrap ignores an arbitrary cached root.json;
-            # python-tuf then replays its verified local root_history before
-            # consulting the network, so legitimate rotations persist.
-            bootstrap=root,
-        )
-        updater.refresh()
         pq_root = self._pq_root()
-        if pq_root is not None:
-            # Under the refresh lock taken in load(), so the per-feed state
-            # file is read and written by one check at a time.
-            verify_tuf_companions(
-                fetcher,
-                root=pq_root,
-                state_path=self._pq_state_path,
-                metadata_dir=metadata,
-                repository_url=self.base_url,
-                verified=self._pq_verified,
-                # Retained as soon as it is accepted: its floor may already
-                # have moved past the previously retained policy.
-                on_policy_accepted=self._retain_pq_policy,
+        rollback = (
+            rollback_metadata_on_failure(metadata)
+            if pq_root is not None
+            else contextlib.nullcontext()
+        )
+        # A refused post-quantum check puts the metadata back as it was, so
+        # rejected metadata never becomes the next refresh's starting point.
+        with rollback:
+            updater = Updater(
+                metadata_dir=str(metadata),
+                metadata_base_url=f"{self.base_url}metadata/",
+                target_dir=str(targets),
+                target_base_url=f"{self.base_url}targets/",
+                fetcher=fetcher,
+                # An explicit bootstrap ignores an arbitrary cached root.json;
+                # python-tuf then replays its verified local root_history before
+                # consulting the network, so legitimate rotations persist.
+                bootstrap=root,
             )
+            updater.refresh()
+            if pq_root is not None:
+                # Under the refresh lock taken in load(), so the per-feed state
+                # file is read and written by one check at a time.
+                verify_tuf_companions(
+                    fetcher,
+                    root=pq_root,
+                    state_path=self._pq_state_path,
+                    metadata_dir=metadata,
+                    repository_url=self.base_url,
+                    verified=self._pq_verified,
+                    # Retained as soon as it is accepted: its floor may already
+                    # have moved past the previously retained policy.
+                    on_policy_accepted=self._retain_pq_policy,
+                )
         target = updater.get_targetinfo(self.trust_target)
         if target is None:
             raise ValueError("store repository signs no publisher trust")

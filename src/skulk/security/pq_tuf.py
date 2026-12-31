@@ -19,9 +19,12 @@ two checks never race on one feed's state file.
 """
 
 import hashlib
-from collections.abc import Callable, MutableSet
+import shutil
+from collections.abc import Callable, Iterator, MutableSet
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -38,6 +41,7 @@ from skulk.security.pq_companion import (
     companion_name,
 )
 from skulk.security.pq_feed import PqFeedGuard
+from skulk.utils.runtime_files import private_directory
 
 TUF_ROLES: Final[tuple[PqRole, ...]] = ("root", "snapshot", "targets", "timestamp")
 """The TUF role files a feed's companions cover."""
@@ -152,3 +156,70 @@ def verify_tuf_companions(
     if decision.policy is None or policy_bytes is None or policy_companion is None:
         return None
     return policy_bytes, policy_companion
+
+
+@contextmanager
+def rollback_metadata_on_failure(metadata_dir: Path) -> Iterator[None]:
+    """Undo a refresh's metadata writes when the refresh or its checks fail.
+
+    python-tuf writes newly verified metadata, the root history included,
+    before the post-quantum check runs. Without this, a classically forged
+    root rotation that the check refuses would stay on disk as the client's
+    starting point and keep refusing genuine updates after the attack ends.
+    A copy taken before the refresh is put back on any exception and
+    removed on success.
+
+    The copy exists under its recovery name only when it is complete: it is
+    written into a staging directory and renamed into place, and it is
+    renamed away before it is deleted. So a copy found under that name at the
+    start is whole and belongs to a refresh that never finished, and it is put
+    back first: the metadata beside it was never accepted. When no metadata
+    existed before the refresh, a failure removes what it wrote, so the next
+    refresh starts from the embedded root again.
+
+    Callers hold their feed's refresh lock around the whole refresh.
+
+    Args:
+        metadata_dir: python-tuf's metadata directory for this feed.
+    """
+    backup = metadata_dir.with_name(f".{metadata_dir.name}.before-refresh")
+    _discard_leftovers(metadata_dir)
+    if backup.exists():
+        _discard(metadata_dir)
+        backup.rename(metadata_dir)
+    existed = metadata_dir.exists()
+    if existed:
+        staging = metadata_dir.with_name(f".{metadata_dir.name}.copying-{uuid4().hex}")
+        # Created owner-only first: on Windows copytree would otherwise give
+        # the copy inherited permissions, and the restored directory would
+        # then fail the client's private-directory check.
+        private_directory(staging)
+        shutil.copytree(metadata_dir, staging, symlinks=True, dirs_exist_ok=True)
+        staging.rename(backup)
+    try:
+        yield
+    except BaseException:
+        # With no earlier metadata, the refresh started from the embedded
+        # root; removing what it wrote makes the next one start there again.
+        _discard(metadata_dir)
+        if existed:
+            backup.rename(metadata_dir)
+        raise
+    _discard(backup)
+
+
+def _discard(directory: Path) -> None:
+    """Remove a directory, first moving it off its name so no partial tree keeps it."""
+    if not directory.exists():
+        return
+    doomed = directory.with_name(f".{directory.name.lstrip('.')}.discard-{uuid4().hex}")
+    directory.rename(doomed)
+    shutil.rmtree(doomed, ignore_errors=True)
+
+
+def _discard_leftovers(metadata_dir: Path) -> None:
+    """Remove staging and discarded copies an interrupted refresh left behind."""
+    for pattern in (f".{metadata_dir.name}.copying-*", "*.discard-*"):
+        for leftover in metadata_dir.parent.glob(pattern):
+            if leftover.name.startswith(".") and leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)

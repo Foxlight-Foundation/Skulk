@@ -1,5 +1,6 @@
 """TUF-verified external model-card catalog with bounded offline fallback."""
 
+import contextlib
 import hashlib
 import json
 import re
@@ -30,7 +31,10 @@ from tuf.ngclient.fetcher import FetcherInterface
 from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 
 from skulk.security.pq_companion import PqRoot
-from skulk.security.pq_tuf import verify_tuf_companions
+from skulk.security.pq_tuf import (
+    rollback_metadata_on_failure,
+    verify_tuf_companions,
+)
 from skulk.shared.models.registry_gguf_metadata import (
     RegistryGgufArtifactMetadata,
     RegistryGgufMetadata,
@@ -1000,19 +1004,28 @@ class TufRegistryClient:
             socket_timeout=self._timeout_seconds,
             app_user_agent="Skulk model-registry client",
         )
-        updater = Updater(
-            metadata_dir=str(self._metadata_dir),
-            metadata_base_url=f"{self._base_url}metadata/",
-            target_dir=str(self._targets_dir),
-            target_base_url=f"{self._base_url}targets/",
-            fetcher=fetcher,
-            # Supplying an explicit bootstrap ignores an arbitrary cached
-            # root.json. python-tuf then replays its verified local root_history
-            # before consulting the network, preserving legitimate rotations.
-            bootstrap=self._embedded_root.read_bytes(),
+        rollback = (
+            rollback_metadata_on_failure(self._metadata_dir)
+            if self._pq_root is not None
+            else contextlib.nullcontext()
         )
-        updater.refresh()
-        self._verify_post_quantum(fetcher)
+        with rollback:
+            updater = Updater(
+                metadata_dir=str(self._metadata_dir),
+                metadata_base_url=f"{self._base_url}metadata/",
+                target_dir=str(self._targets_dir),
+                target_base_url=f"{self._base_url}targets/",
+                fetcher=fetcher,
+                # Supplying an explicit bootstrap ignores an arbitrary cached
+                # root.json. python-tuf then replays its verified local
+                # root_history before consulting the network, preserving
+                # legitimate rotations.
+                bootstrap=self._embedded_root.read_bytes(),
+            )
+            updater.refresh()
+            # A refused check puts the metadata back as it was, so rejected
+            # metadata never becomes the next refresh's starting point.
+            self._verify_post_quantum(fetcher)
         return updater
 
     def _verify_post_quantum(self, fetcher: FetcherInterface) -> None:
