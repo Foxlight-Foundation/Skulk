@@ -72,3 +72,7 @@ Reports whether this node can authenticate to Hugging Face, and whether it is th
 ### vLLM build prerequisites (`vllm-prerequisites`)
 
 When a vLLM engine is configured, verifies the node can actually compile its kernels. vLLM JITs Triton and torch.compile kernels at runtime, shelling out to a C++ compiler (Inductor drives g++, so gcc alone is not enough) against the Python development headers; neither is a dependency of the vLLM wheel. Without them the node advertises vLLM capacity and accepts placements, then fails every engine start with an InductorError.
+
+### Post-quantum TLS key exchange (`post-quantum-tls`)
+
+Reports whether this node's Python TLS library offers the hybrid post-quantum key exchange X25519MLKEM768 by default (OpenSSL 3.5 or newer). The phone link's inner TLS listener and every HTTPS client in the Python runtime use it. Without it, connections fall back to classical key exchange, and recorded traffic stays private only while X25519 holds. The Zenoh data plane carries its own hybrid provider and does not depend on this.
