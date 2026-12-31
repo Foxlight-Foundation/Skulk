@@ -1800,6 +1800,20 @@ The system uses event sourcing for state management:
   subjects; canonical node truth exposes the non-secret stable installation ID
   for those references and for restart targeting.
 
+### Post-quantum feed signatures
+
+`src/skulk/security/` verifies `foxlight-pq-companion-v1` ML-DSA-65 companions
+(`<file>.mldsa`) beside signed feed files and each feed's `pq/policy.json`,
+signed by its offline post-quantum root embedded in `security/pq_roots/`
+(registry and store, ceremony fingerprints pinned by a test). `PqFeedGuard`
+keeps a private per-feed state file: the policy version never goes down and
+`required: true` latches forever. While optional, failures are logged and the
+classical signature decides; once required they refuse like a classical
+failure. Old Skulk never fetches these files, so publishers can add them
+without breaking released readers. Never put ML-DSA keys inside a TUF root
+while released readers would reject them; work lands on
+`initiative/pq-hardening`.
+
 ### Rust Components
 Rust code in `rust/` provides:
 - `networking`: libp2p networking (gossipsub, peer discovery)
