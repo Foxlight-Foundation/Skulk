@@ -30,6 +30,8 @@ use zenoh_result::ZResult;
 
 mod unicast;
 mod utils;
+#[cfg(test)]
+mod pq_tests;
 pub use unicast::*;
 pub use utils::TlsConfigurator;
 

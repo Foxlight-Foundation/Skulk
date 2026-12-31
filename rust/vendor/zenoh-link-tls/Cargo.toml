@@ -52,6 +52,7 @@ version = "0.22.1"
 [dependencies.rustls]
 version = "0.23.31"
 features = [
+    "aws_lc_rs",
     "logging",
     "ring",
     "tls12",
