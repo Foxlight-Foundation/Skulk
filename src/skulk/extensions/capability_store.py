@@ -41,7 +41,12 @@ from skulk.extensions.runtime_files import (
     read_private,
     write_private,
 )
-from skulk.security.pq_companion import MAX_POLICY_BYTES, PqRoot, load_embedded_root
+from skulk.security.pq_companion import (
+    MAX_COMPANION_BYTES,
+    MAX_POLICY_BYTES,
+    PqRoot,
+    load_embedded_root,
+)
 from skulk.security.pq_feed import PqCheckResult, PqFeedGuard, PqRollbackError
 from skulk.security.pq_tuf import verify_tuf_companions
 
@@ -122,6 +127,10 @@ class _RetainedTrust(BaseModel):
     sha256: Digest = Field(description="Digest of the verified document bytes.")
     revision: int = Field(ge=1, description="Trust revision the document carries.")
     verified_at: int = Field(gt=0, description="Unix time the document was verified.")
+
+
+_RETAINED_POLICY_BYTES: Final = 4 * (MAX_POLICY_BYTES + MAX_COMPANION_BYTES) // 3 + 4096
+"""Read bound for the retained policy: both documents base64-encoded, plus JSON."""
 
 
 class _RetainedPqPolicy(BaseModel):
@@ -305,16 +314,17 @@ class StoreTrustClient:
         if pq_root is not None:
             # Under the refresh lock taken in load(), so the per-feed state
             # file is read and written by one check at a time.
-            accepted = verify_tuf_companions(
+            verify_tuf_companions(
                 fetcher,
                 root=pq_root,
                 state_path=self._pq_state_path,
                 metadata_dir=metadata,
                 repository_url=self.base_url,
                 verified=self._pq_verified,
+                # Retained as soon as it is accepted: its floor may already
+                # have moved past the previously retained policy.
+                on_policy_accepted=self._retain_pq_policy,
             )
-            if accepted is not None:
-                self._retain_pq_policy(*accepted)
         target = updater.get_targetinfo(self.trust_target)
         if target is None:
             raise ValueError("store repository signs no publisher trust")
@@ -406,7 +416,7 @@ class StoreTrustClient:
         policy_companion: bytes | None = None
         try:
             retained = _RetainedPqPolicy.model_validate_json(
-                read_private(self._pq_policy_path, 2 * MAX_POLICY_BYTES + 4096)
+                read_private(self._pq_policy_path, _RETAINED_POLICY_BYTES)
             )
             policy_bytes = base64.b64decode(retained.policy, validate=True)
             policy_companion = base64.b64decode(retained.companion, validate=True)

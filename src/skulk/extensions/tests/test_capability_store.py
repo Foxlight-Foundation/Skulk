@@ -1509,3 +1509,41 @@ async def test_store_catalog_companion_problems_are_reported_while_optional(
 ) -> None:
     host, _ = _pq_catalog(tmp_path, required=False, signed=False)
     assert (await host.fetch()).claims.publisher == "fixture"
+
+
+async def test_a_trickling_catalog_companion_counts_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import skulk.extensions.runtime_catalog as runtime_catalog_module
+
+    monkeypatch.setattr(runtime_catalog_module, "_COMPANION_SECONDS", 0.05)
+    _, client, publisher = _pq_store(tmp_path, required=True)
+    catalog_bytes = _catalog(publisher)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == STORE_CATALOG:
+            return httpx.Response(200, content=catalog_bytes)
+        if str(request.url) == STORE_CATALOG + ".mldsa":
+            await asyncio.sleep(5)
+        return httpx.Response(404)
+
+    host = HostCatalog(
+        tmp_path / "manager", transport=httpx.MockTransport(respond), store=client
+    )
+    with pytest.raises(CatalogRefusedError) as refused:
+        await host.fetch()
+    assert refused.value.code == "catalog_invalid"
+
+
+def test_the_store_policy_is_retained_even_when_a_role_check_fails(
+    tmp_path: Path,
+) -> None:
+    repository, client, _ = _pq_store(tmp_path, required=True)
+    del repository.files[f"{repository.base_url}metadata/1.snapshot.json.mldsa"]
+    with pytest.raises(StoreTrustUnavailableError):
+        client.load(offline=False)
+    # The policy was accepted (its floor moved) before the snapshot check
+    # failed, so publisher documents are still checked under it.
+    assert client.needs_publisher_companion()

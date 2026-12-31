@@ -855,6 +855,10 @@ def _catalog_trust(value: object) -> RuntimeTrust:
     )
 
 
+_COMPANION_SECONDS: Final = 10
+"""Overall deadline for reading a catalog's post-quantum companion."""
+
+
 class CatalogSource(BaseModel):
     """Host-local catalog address; never accept a URL override on a read request."""
 
@@ -1934,7 +1938,15 @@ class HostCatalog:
         try:
             if not await asyncio.to_thread(store.needs_publisher_companion):
                 return
-            companion = await self._download_companion(source)
+            try:
+                # The catalog's own read has its deadline; this one must not
+                # hold the catalog guard past a slow or trickling server. A
+                # companion that misses it counts as missing, for the policy
+                # to judge.
+                async with asyncio.timeout(_COMPANION_SECONDS):
+                    companion = await self._download_companion(source)
+            except TimeoutError:
+                companion = None
             await asyncio.to_thread(
                 store.check_publisher_document, name, raw, companion
             )
