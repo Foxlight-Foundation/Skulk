@@ -1,5 +1,6 @@
 """Tests for undoing a refused refresh's TUF metadata writes."""
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -57,3 +58,36 @@ def test_a_first_refresh_with_no_metadata_yet(tmp_path: Path) -> None:
     # Nothing existed before, so what the refused refresh wrote is removed and
     # the next refresh starts from the embedded root again.
     assert not metadata.exists()
+
+
+def test_a_partial_copy_never_replaces_intact_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    metadata = _metadata(tmp_path)
+
+    def failing_copy(*_: object, **__: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shutil, "copytree", failing_copy)
+    with pytest.raises(OSError), rollback_metadata_on_failure(metadata):
+        pass
+    monkeypatch.undo()
+    # The failed copy never took the recovery name, so the next refresh keeps
+    # the intact metadata and clears the staging leftover.
+    with rollback_metadata_on_failure(metadata):
+        assert (metadata / "targets.json").read_text() == "targets 1"
+    assert [entry.name for entry in tmp_path.iterdir()] == ["metadata"]
+
+
+def test_an_interrupted_cleanup_never_restores_over_accepted_metadata(
+    tmp_path: Path,
+) -> None:
+    metadata = _metadata(tmp_path)
+    # A deletion that stopped partway leaves its tree under a discard name,
+    # never under the recovery name.
+    leftover = tmp_path / ".metadata.before-refresh.discard-0"
+    leftover.mkdir()
+    (leftover / "targets.json").write_text("half deleted")
+    with rollback_metadata_on_failure(metadata):
+        assert (metadata / "targets.json").read_text() == "targets 1"
+    assert not leftover.exists()
