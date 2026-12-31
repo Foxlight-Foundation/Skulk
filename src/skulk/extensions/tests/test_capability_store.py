@@ -36,6 +36,7 @@ from skulk.extensions.runtime_catalog import (
 )
 from skulk.extensions.runtime_files import private_directory
 from skulk.extensions.tests.store_repository import StoreRepository, trust_document
+from skulk.security.tests import pq_fixtures
 
 STORE_CATALOG = CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_CATALOG_DOCUMENT
 
@@ -1363,3 +1364,95 @@ def test_a_trust_target_must_be_a_versioned_json_path(
 ) -> None:
     with pytest.raises(ValueError, match="versioned JSON target path"):
         StoreTrustClient(tmp_path / "trust", trust_target=trust_target)
+
+
+def _pq_store(
+    root: Path, *, required: bool, timestamp: bool = True
+) -> tuple[StoreRepository, StoreTrustClient, Ed25519PrivateKey]:
+    """A store whose repository serves a post-quantum policy, checked against a test root."""
+    repository = StoreRepository()
+    publisher = Ed25519PrivateKey.generate()
+    repository.publish_trust(trust_document(publisher, revision=1))
+    policy, policy_companion = pq_fixtures.signed_policy(
+        "skulkapps.foxlight.ai", required=required, timestamp=timestamp
+    )
+    base = repository.base_url
+    repository.files[f"{base}pq/policy.json"] = policy
+    repository.files[f"{base}pq/policy.json.mldsa"] = policy_companion
+    online = pq_fixtures.fixture_key("online")
+    roles = {
+        "root": (repository.embedded_root, pq_fixtures.fixture_key("root")),
+        "targets": (repository.targets.to_bytes(), online),
+        "snapshot": (repository.snapshot.to_bytes(), online),
+        "timestamp": (repository.timestamp.to_bytes(), online),
+    }
+    versions = {
+        "root": 1,
+        "targets": repository.publications,
+        "snapshot": repository.publications,
+        "timestamp": repository.timestamps,
+    }
+    for role, (data, key) in roles.items():
+        name = f"{versions[role]}.{role}.json"
+        repository.files[f"{base}metadata/{name}.mldsa"] = pq_fixtures.companion(
+            name, data, key
+        )
+    manager = root / "manager"
+    private_directory(manager)
+    embedded = root / "capability_store_root.json"
+    embedded.write_bytes(repository.embedded_root)
+    client = StoreTrustClient(
+        manager / "store-trust",
+        embedded_root=embedded,
+        fetcher=repository.fetcher,
+        pq_root=pq_fixtures.fixture_root("skulkapps.foxlight.ai"),
+    )
+    return repository, client, publisher
+
+
+def test_store_trust_verifies_post_quantum_companions_when_required(
+    tmp_path: Path,
+) -> None:
+    repository, client, _ = _pq_store(tmp_path, required=True)
+    assert client.load(offline=False).revision == 1
+    assert any(
+        url.endswith("1.targets.json.mldsa") for url in repository.fetcher.requests
+    )
+    assert any(
+        url.endswith("1.timestamp.json.mldsa") for url in repository.fetcher.requests
+    )
+
+
+def test_store_trust_refuses_a_missing_companion_once_required(tmp_path: Path) -> None:
+    repository, client, _ = _pq_store(tmp_path, required=True)
+    del repository.files[f"{repository.base_url}metadata/1.snapshot.json.mldsa"]
+    with pytest.raises(StoreTrustUnavailableError):
+        client.load(offline=False)
+
+
+def test_store_trust_keeps_its_retained_copy_when_a_required_refresh_fails(
+    tmp_path: Path,
+) -> None:
+    repository, client, publisher = _pq_store(tmp_path, required=True)
+    assert client.load(offline=False).revision == 1
+    # A new publication whose companions never appear: a forged-classical
+    # publication looks exactly like this to a reader.
+    repository.publish_trust(trust_document(publisher, revision=2))
+    assert client.load(offline=False).revision == 1
+
+
+def test_store_trust_reports_missing_companions_while_optional(tmp_path: Path) -> None:
+    repository, client, _ = _pq_store(tmp_path, required=False)
+    del repository.files[f"{repository.base_url}metadata/1.snapshot.json.mldsa"]
+    assert client.load(offline=False).revision == 1
+
+
+def test_store_trust_uses_the_embedded_root_only_for_the_built_in_store(
+    tmp_path: Path,
+) -> None:
+    built_in = StoreTrustClient(tmp_path / "a")
+    assert built_in._pq_root() is not None  # pyright: ignore[reportPrivateUsage]
+    other = StoreTrustClient(
+        tmp_path / "b", base_url="https://private.example.test/trust/"
+    )
+    assert other._pq_root() is None  # pyright: ignore[reportPrivateUsage]

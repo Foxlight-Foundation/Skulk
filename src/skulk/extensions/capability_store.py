@@ -22,7 +22,7 @@ import hashlib
 import re
 import time
 from pathlib import Path
-from typing import Final, final
+from typing import Final, Literal, final
 
 from filelock import FileLock
 
@@ -40,6 +40,8 @@ from skulk.extensions.runtime_files import (
     read_private,
     write_private,
 )
+from skulk.security.pq_companion import PqRoot, load_embedded_root
+from skulk.security.pq_tuf import verify_tuf_companions
 
 CAPABILITY_STORE_TRUST_URL: Final = "https://skulkapps.foxlight.ai/trust/"
 """TUF repository of the built-in store; metadata and targets live beneath it."""
@@ -102,7 +104,9 @@ def _retained_name(trust_target: str) -> str:
     """
     if trust_target == CAPABILITY_STORE_TRUST_TARGET:
         return _CAPABILITY_RETAINED_NAME
-    return f"last-known-good-{hashlib.sha256(trust_target.encode()).hexdigest()[:16]}.json"
+    return (
+        f"last-known-good-{hashlib.sha256(trust_target.encode()).hexdigest()[:16]}.json"
+    )
 
 
 class _RetainedTrust(BaseModel):
@@ -142,6 +146,7 @@ class StoreTrustClient:
         fetcher: FetcherInterface | None = None,
         socket_timeout_seconds: int = 4,
         trust_target: str = CAPABILITY_STORE_TRUST_TARGET,
+        pq_root: PqRoot | Literal["embedded"] | None = "embedded",
     ) -> None:
         """Configure the store without touching the network or the disk.
 
@@ -162,6 +167,10 @@ class StoreTrustClient:
                 as engine packages, names its own target here from host
                 code; it then has its own retained copy and its own revision
                 floor, and never receives the capability publishers.
+            pq_root: The store's offline post-quantum root. ``"embedded"``
+                uses the root shipped with Skulk when ``base_url`` is the
+                built-in store, and none for any other repository; ``None``
+                skips post-quantum checks.
 
         Raises:
             ValueError: ``trust_target`` is not a versioned JSON target path.
@@ -177,6 +186,8 @@ class StoreTrustClient:
         self.socket_timeout_seconds = socket_timeout_seconds
         self.trust_target = trust_target
         self.retained_path = cache_dir / _retained_name(trust_target)
+        self._pq_root_setting = pq_root
+        self._pq_verified: set[tuple[int, str, str]] = set()
 
     @property
     def available(self) -> bool:
@@ -258,23 +269,38 @@ class StoreTrustClient:
             root = source.read(_ROOT_BYTES + 1)
         if len(root) > _ROOT_BYTES:
             raise ValueError("embedded store root exceeds bound")
+        fetcher = (
+            self.fetcher
+            if self.fetcher is not None
+            else Urllib3Fetcher(
+                socket_timeout=self.socket_timeout_seconds,
+                app_user_agent="Skulk capability-store client",
+            )
+        )
         updater = Updater(
             metadata_dir=str(metadata),
             metadata_base_url=f"{self.base_url}metadata/",
             target_dir=str(targets),
             target_base_url=f"{self.base_url}targets/",
-            fetcher=self.fetcher
-            if self.fetcher is not None
-            else Urllib3Fetcher(
-                socket_timeout=self.socket_timeout_seconds,
-                app_user_agent="Skulk capability-store client",
-            ),
+            fetcher=fetcher,
             # An explicit bootstrap ignores an arbitrary cached root.json;
             # python-tuf then replays its verified local root_history before
             # consulting the network, so legitimate rotations persist.
             bootstrap=root,
         )
         updater.refresh()
+        pq_root = self._pq_root()
+        if pq_root is not None:
+            # Under the refresh lock taken in load(), so the per-feed state
+            # file is read and written by one check at a time.
+            verify_tuf_companions(
+                fetcher,
+                root=pq_root,
+                state_path=self.cache_dir / "pq" / "store-state.json",
+                metadata_dir=metadata,
+                repository_url=self.base_url,
+                verified=self._pq_verified,
+            )
         target = updater.get_targetinfo(self.trust_target)
         if target is None:
             raise ValueError("store repository signs no publisher trust")
@@ -306,6 +332,15 @@ class StoreTrustClient:
                 .encode(),
             )
         return trust
+
+    def _pq_root(self) -> PqRoot | None:
+        """The post-quantum root this client checks the store's metadata against."""
+        setting = self._pq_root_setting
+        if setting is None or isinstance(setting, PqRoot):
+            return setting
+        if self.base_url != CAPABILITY_STORE_TRUST_URL:
+            return None
+        return load_embedded_root("store")
 
     def _retained(self) -> _RetainedTrust:
         """The retained record, checked against its digest; raises when unusable."""
