@@ -89,7 +89,7 @@ def verify_tuf_companions(
     metadata_dir: Path,
     repository_url: str,
     verified: VerifiedCompanions,
-) -> None:
+) -> tuple[bytes, bytes] | None:
     """Check a freshly refreshed TUF repository's role files against their companions.
 
     Args:
@@ -102,18 +102,24 @@ def verify_tuf_companions(
             the same bytes under the same policy version is not fetched again,
             and newly verified ones are added.
 
+    Returns:
+        The served policy and its companion when they were accepted, so a
+        client can retain them for documents checked later under the policy's
+        `publisher` role; None when no usable policy was served.
+
     Raises:
         PqRequiredError: The feed requires post-quantum signatures and a role
             file lacks a valid companion, or no usable policy was served.
         PqRollbackError: The feed served an older policy than one accepted.
     """
     guard = PqFeedGuard(root, state_path)
-    decision = guard.accept_policy(
-        fetch_optional(fetcher, f"{repository_url}{POLICY_PATH}", MAX_POLICY_BYTES),
-        fetch_optional(
-            fetcher, f"{repository_url}{POLICY_COMPANION_PATH}", MAX_COMPANION_BYTES
-        ),
+    policy_bytes = fetch_optional(
+        fetcher, f"{repository_url}{POLICY_PATH}", MAX_POLICY_BYTES
     )
+    policy_companion = fetch_optional(
+        fetcher, f"{repository_url}{POLICY_COMPANION_PATH}", MAX_COMPANION_BYTES
+    )
+    decision = guard.accept_policy(policy_bytes, policy_companion)
     policy_version = decision.policy.version if decision.policy is not None else 0
     for role in TUF_ROLES:
         if not guard.needs_companion(role):
@@ -131,3 +137,6 @@ def verify_tuf_companions(
         )
         if guard.check(role, name, data, companion).outcome == "verified":
             verified.add(memo)
+    if decision.policy is None or policy_bytes is None or policy_companion is None:
+        return None
+    return policy_bytes, policy_companion

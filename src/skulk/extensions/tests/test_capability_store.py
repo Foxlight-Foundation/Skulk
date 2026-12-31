@@ -1456,3 +1456,56 @@ def test_store_trust_uses_the_embedded_root_only_for_the_built_in_store(
         tmp_path / "b", base_url="https://private.example.test/trust/"
     )
     assert other._pq_root() is None  # pyright: ignore[reportPrivateUsage]
+
+
+def _pq_catalog(
+    root: Path, *, required: bool, signed: bool = True
+) -> tuple[HostCatalog, list[httpx.Request]]:
+    """A host reading the store catalog under a post-quantum store policy."""
+    _, client, publisher = _pq_store(root, required=required)
+    catalog_bytes = _catalog(publisher)
+    name = "skulkapps.foxlight.ai/catalog/catalog.json"
+    companion = pq_fixtures.companion(
+        name,
+        catalog_bytes if signed else b"another document",
+        pq_fixtures.fixture_key("online"),
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if str(request.url) == STORE_CATALOG:
+            return httpx.Response(200, content=catalog_bytes)
+        if str(request.url) == STORE_CATALOG + ".mldsa":
+            return httpx.Response(200, content=companion)
+        return httpx.Response(404)
+
+    host = HostCatalog(
+        root / "manager", transport=httpx.MockTransport(respond), store=client
+    )
+    return host, requests
+
+
+async def test_store_catalog_with_a_valid_post_quantum_companion_is_read(
+    tmp_path: Path,
+) -> None:
+    host, requests = _pq_catalog(tmp_path, required=True)
+    verified = await host.fetch()
+    assert verified.claims.publisher == "fixture"
+    assert str(requests[-1].url) == STORE_CATALOG + ".mldsa"
+
+
+async def test_store_catalog_without_a_valid_companion_is_refused_once_required(
+    tmp_path: Path,
+) -> None:
+    host, _ = _pq_catalog(tmp_path, required=True, signed=False)
+    with pytest.raises(CatalogRefusedError) as refused:
+        await host.fetch()
+    assert refused.value.code == "catalog_invalid"
+
+
+async def test_store_catalog_companion_problems_are_reported_while_optional(
+    tmp_path: Path,
+) -> None:
+    host, _ = _pq_catalog(tmp_path, required=False, signed=False)
+    assert (await host.fetch()).claims.publisher == "fixture"

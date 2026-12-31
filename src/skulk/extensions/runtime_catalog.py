@@ -68,6 +68,11 @@ from skulk.extensions.runtime_files import (
     read_private,
     write_private,
 )
+from skulk.security.pq_companion import (
+    COMPANION_SUFFIX,
+    MAX_COMPANION_BYTES,
+    PqCompanionError,
+)
 
 LEGACY_CATALOG_PROTOCOLS: tuple[int, ...] = (1, 2, 3)
 """Issued legacy catalog windows, unchanged by native discovery."""
@@ -1849,6 +1854,8 @@ class HostCatalog:
                     "catalog_unreachable", "catalog unavailable"
                 ) from None
             verified = verify_catalog(raw, trust, now=current_time)
+            if self._is_store(candidate):
+                await self._check_store_companion(candidate, raw)
             if (
                 self._is_store(candidate)
                 and len(documents) > 1
@@ -1907,6 +1914,62 @@ class HostCatalog:
             self._save(current.model_copy(update={"floors": floors}))
             write_private(destination, verified.document)
             return verified
+
+    async def _check_store_companion(self, source: CatalogSource, raw: bytes) -> None:
+        """Check the built-in store's catalog against its post-quantum companion.
+
+        The store's policy decides: while it is optional a missing or invalid
+        companion is only reported; once it requires post-quantum signatures
+        the catalog is refused like one with a bad classical signature.
+
+        Raises:
+            CatalogRefusedError: ``catalog_invalid`` when the store requires a
+                post-quantum signature this catalog lacks.
+        """
+        store = self.store
+        if store is None:
+            return
+        parsed = urlsplit(source.base_url)
+        name = f"{parsed.hostname}{parsed.path}{source.document_filename}"
+        try:
+            if not await asyncio.to_thread(store.needs_publisher_companion):
+                return
+            companion = await self._download_companion(source)
+            await asyncio.to_thread(
+                store.check_publisher_document, name, raw, companion
+            )
+        except PqCompanionError:
+            raise CatalogRefusedError(
+                "catalog_invalid", "catalog lacks a valid post-quantum signature"
+            ) from None
+
+    async def _download_companion(self, source: CatalogSource) -> bytes | None:
+        """Read the catalog's ``.mldsa`` companion, or None if absent or unreadable.
+
+        Absence decides nothing here: the store's policy does.
+        """
+        try:
+            async with (
+                self._client(source) as client,
+                client.stream(
+                    "GET",
+                    source.base_url
+                    + quote(source.document_filename)
+                    + COMPANION_SUFFIX,
+                ) as response,
+            ):
+                if response.status_code != 200:
+                    return None
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    return None
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > MAX_COMPANION_BYTES:
+                        return None
+                    raw.extend(chunk)
+                return bytes(raw)
+        except httpx.HTTPError:
+            return None
 
     async def _download(self, source: CatalogSource) -> bytes:
         """Read one bounded signed document; never follow redirects or decompress."""
