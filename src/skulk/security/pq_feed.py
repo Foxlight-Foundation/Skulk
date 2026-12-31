@@ -221,9 +221,14 @@ def enforce(feed: str, result: PqCheckResult) -> PqCheckResult:
         raise PqRequiredError(
             f"{feed} requires post-quantum signatures: {result.detail}"
         )
-    logger.warning(
-        f"{feed} post-quantum check not satisfied (optional): {result.detail}"
-    )
+    if result.outcome == "no_policy":
+        # The normal state of a feed that has not started publishing
+        # companions; repeating it on every refresh would only be noise.
+        logger.debug(f"{feed} post-quantum check skipped: {result.detail}")
+    else:
+        logger.warning(
+            f"{feed} post-quantum check not satisfied (optional): {result.detail}"
+        )
     return result
 
 
@@ -265,6 +270,21 @@ class PqFeedGuard:
     def required(self) -> bool:
         """Whether this feed requires post-quantum signatures."""
         return self._state.required
+
+    def needs_companion(self, role: PqRole) -> bool:
+        """Whether checking `role` can change the outcome, so its companion is worth fetching.
+
+        False when the accepted policy assigns the role no keys, or when the
+        feed has no usable policy and is optional (the check would only report
+        the missing policy again). A required feed with no usable policy has
+        already refused in `accept_policy`.
+        """
+        if self._policy is None:
+            return self._state.required
+        try:
+            return self._policy.role_keys(role) is not None
+        except PqCompanionError:
+            return True
 
     def accept_policy(
         self, policy_bytes: bytes | None, companion_bytes: bytes | None

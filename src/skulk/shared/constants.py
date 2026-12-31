@@ -203,9 +203,11 @@ SKULK_CUSTOM_MODEL_CARDS_DIR = SKULK_DATA_HOME / "custom_model_cards"
 SKULK_MODEL_REGISTRY_ENABLED = (
     _env("SKULK_MODEL_REGISTRY_ENABLED", "true") or "false"
 ).lower() == "true"
+FOXLIGHT_MODEL_REGISTRY_URL = "https://registry.foxlight.ai/"
+"""The Foxlight model registry, the feed Skulk embeds trust roots for."""
 SKULK_MODEL_REGISTRY_URL = (
-    _env("SKULK_MODEL_REGISTRY_URL", "https://registry.foxlight.ai/")
-    or "https://registry.foxlight.ai/"
+    _env("SKULK_MODEL_REGISTRY_URL", FOXLIGHT_MODEL_REGISTRY_URL)
+    or FOXLIGHT_MODEL_REGISTRY_URL
 )
 _MODEL_REGISTRY_CACHE_DIR_ENV = _env("SKULK_MODEL_REGISTRY_CACHE_DIR")
 SKULK_MODEL_REGISTRY_CACHE_DIR = (

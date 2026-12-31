@@ -26,8 +26,20 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from tuf.api.exceptions import DownloadError, DownloadHTTPError
+from tuf.ngclient.fetcher import FetcherInterface
 from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 
+from skulk.security.pq_companion import (
+    MAX_COMPANION_BYTES,
+    MAX_POLICY_BYTES,
+    POLICY_COMPANION_PATH,
+    POLICY_PATH,
+    PqRole,
+    PqRoot,
+    companion_name,
+)
+from skulk.security.pq_feed import PqFeedGuard
 from skulk.shared.models.registry_gguf_metadata import (
     RegistryGgufArtifactMetadata,
     RegistryGgufMetadata,
@@ -767,6 +779,25 @@ StreamedCatalogCard = tuple[
 ]
 
 
+def _fetch_optional(
+    fetcher: FetcherInterface, url: str, max_length: int
+) -> bytes | None:
+    """Fetch a post-quantum file, or None when it is absent or unreachable.
+
+    Absence is a normal state until a feed publishes companions, and a fetch
+    failure counts the same: the feed's policy decides whether it matters.
+    """
+    try:
+        return fetcher.download_bytes(url, max_length)
+    except DownloadHTTPError as error:
+        if error.status_code != 404:
+            logger.debug(f"post-quantum fetch of {url} answered {error.status_code}")
+        return None
+    except DownloadError as error:
+        logger.debug(f"post-quantum fetch of {url} failed: {error}")
+        return None
+
+
 class TufRegistryClient:
     """Load a signed catalog and retain a hash-bound last-known-good copy."""
 
@@ -778,8 +809,19 @@ class TufRegistryClient:
         embedded_root: Path,
         timeout_seconds: int,
         max_stale_days: int,
+        pq_root: PqRoot | None = None,
     ) -> None:
-        """Configure registry transport, trust anchor, and offline policy."""
+        """Configure registry transport, trust anchors, and offline policy.
+
+        Args:
+            base_url: The registry feed root.
+            cache_dir: Where verified metadata and last-known-good files live.
+            embedded_root: The embedded classical TUF root.
+            timeout_seconds: Per-request socket timeout.
+            max_stale_days: How old a last-known-good catalog may be.
+            pq_root: The feed's offline post-quantum root, or None to skip
+                post-quantum checks (tests of classical behavior only).
+        """
         self._base_url = base_url.rstrip("/") + "/"
         self._cache_dir = cache_dir
         self._embedded_root = embedded_root
@@ -804,6 +846,8 @@ class TufRegistryClient:
             cache_dir / "last-known-good-engine-support-metadata.json"
         )
         self._lock = FileLock(str(cache_dir / "refresh.lock"))
+        self._pq_root = pq_root
+        self._pq_verified: set[tuple[int, str, str]] = set()
 
     def load_catalog(
         self,
@@ -967,21 +1011,93 @@ class TufRegistryClient:
             )
 
     def _create_refreshed_updater(self) -> Updater:
+        """Refresh TUF metadata from the embedded root, then check its companions.
+
+        Every refresh path goes through here, so the post-quantum check
+        (`_verify_post_quantum`) covers the catalog, advisories and engine
+        support alike.
+
+        Raises:
+            PqRequiredError: The registry requires post-quantum signatures and
+                the refreshed metadata lacks valid ones. Callers fall back to
+                their last-known-good copy, as for a classical failure.
+        """
         self._metadata_dir.mkdir(parents=True, exist_ok=True)
         self._targets_dir.mkdir(parents=True, exist_ok=True)
+        fetcher = Urllib3Fetcher(
+            socket_timeout=self._timeout_seconds,
+            app_user_agent="Skulk model-registry client",
+        )
         updater = Updater(
             metadata_dir=str(self._metadata_dir),
             metadata_base_url=f"{self._base_url}metadata/",
             target_dir=str(self._targets_dir),
             target_base_url=f"{self._base_url}targets/",
-            fetcher=Urllib3Fetcher(
-                socket_timeout=self._timeout_seconds,
-                app_user_agent="Skulk model-registry client",
-            ),
+            fetcher=fetcher,
+            # Supplying an explicit bootstrap ignores an arbitrary cached
+            # root.json. python-tuf then replays its verified local root_history
+            # before consulting the network, preserving legitimate rotations.
             bootstrap=self._embedded_root.read_bytes(),
         )
         updater.refresh()
+        self._verify_post_quantum(fetcher)
         return updater
+
+    def _verify_post_quantum(self, fetcher: FetcherInterface) -> None:
+        """Check the refreshed metadata's ML-DSA companions under the feed policy.
+
+        python-tuf has already verified the classical signatures and written the
+        trusted metadata bytes to `metadata_dir`. Each trusted role file is
+        checked against its served companion (`metadata/<version>.<role>.json.mldsa`). The
+        catalog and every other target are bound to the checked targets
+        metadata by their hashes. A role the policy assigns no keys is skipped,
+        and a companion this client already verified for the same bytes under
+        the same policy version is not fetched again.
+
+        Raises:
+            PqRequiredError: The feed requires post-quantum signatures and a
+                check did not verify.
+            PqRollbackError: The registry served an older policy than one
+                already accepted.
+        """
+        if self._pq_root is None:
+            return
+        guard = PqFeedGuard(
+            self._pq_root, self._cache_dir / "pq" / "registry-state.json"
+        )
+        decision = guard.accept_policy(
+            _fetch_optional(
+                fetcher, f"{self._base_url}{POLICY_PATH}", MAX_POLICY_BYTES
+            ),
+            _fetch_optional(
+                fetcher, f"{self._base_url}{POLICY_COMPANION_PATH}", MAX_COMPANION_BYTES
+            ),
+        )
+        policy_version = decision.policy.version if decision.policy is not None else 0
+        roles: tuple[PqRole, ...] = ("root", "snapshot", "targets", "timestamp")
+        for role in roles:
+            if not guard.needs_companion(role):
+                continue
+            data = (self._metadata_dir / f"{role}.json").read_bytes()
+            # Every companion is named by its role file's version, the
+            # timestamp's included: `timestamp.json` itself is replaced on
+            # every publication, but `<v>.timestamp.json.mldsa` is written
+            # once, before the timestamp it signs, so a reader can never pair
+            # a new timestamp with an old companion.
+            version = _TrustedTargetsMetadataVersion.model_validate_json(
+                data, strict=False
+            ).signed.version
+            name = f"{version}.{role}.json"
+            memo = (policy_version, name, hashlib.sha256(data).hexdigest())
+            if memo in self._pq_verified:
+                continue
+            companion = _fetch_optional(
+                fetcher,
+                f"{self._base_url}metadata/{companion_name(name)}",
+                MAX_COMPANION_BYTES,
+            )
+            if guard.check(role, name, data, companion).outcome == "verified":
+                self._pq_verified.add(memo)
 
     @staticmethod
     def _stream_catalog_payload(
@@ -1223,20 +1339,7 @@ class TufRegistryClient:
 
     def _refresh_engine_support(self) -> RegistryEngineSupport:
         """Perform a TUF refresh and retain the verified support matrix."""
-        self._metadata_dir.mkdir(parents=True, exist_ok=True)
-        self._targets_dir.mkdir(parents=True, exist_ok=True)
-        updater = Updater(
-            metadata_dir=str(self._metadata_dir),
-            metadata_base_url=f"{self._base_url}metadata/",
-            target_dir=str(self._targets_dir),
-            target_base_url=f"{self._base_url}targets/",
-            fetcher=Urllib3Fetcher(
-                socket_timeout=self._timeout_seconds,
-                app_user_agent="Skulk model-registry client",
-            ),
-            bootstrap=self._embedded_root.read_bytes(),
-        )
-        updater.refresh()
+        updater = self._create_refreshed_updater()
         target = updater.get_targetinfo("v1/engine-support.json")
         if target is None:
             raise ValueError("signed repository has no v1/engine-support.json target")
@@ -1255,20 +1358,7 @@ class TufRegistryClient:
     def _refresh_advisories(self) -> RegistryAdvisories:
         """Perform a TUF refresh and retain the verified advisory target."""
 
-        self._metadata_dir.mkdir(parents=True, exist_ok=True)
-        self._targets_dir.mkdir(parents=True, exist_ok=True)
-        updater = Updater(
-            metadata_dir=str(self._metadata_dir),
-            metadata_base_url=f"{self._base_url}metadata/",
-            target_dir=str(self._targets_dir),
-            target_base_url=f"{self._base_url}targets/",
-            fetcher=Urllib3Fetcher(
-                socket_timeout=self._timeout_seconds,
-                app_user_agent="Skulk model-registry client",
-            ),
-            bootstrap=self._embedded_root.read_bytes(),
-        )
-        updater.refresh()
+        updater = self._create_refreshed_updater()
         target = updater.get_targetinfo("v1/advisories.json")
         if target is None:
             advisories = RegistryAdvisories(
@@ -1290,23 +1380,7 @@ class TufRegistryClient:
         catalog_validator: Callable[[RegistryCatalog], object] | None,
     ) -> RegistryCatalog:
         """Perform a normal python-tuf refresh and persist verified target bytes."""
-        self._metadata_dir.mkdir(parents=True, exist_ok=True)
-        self._targets_dir.mkdir(parents=True, exist_ok=True)
-        updater = Updater(
-            metadata_dir=str(self._metadata_dir),
-            metadata_base_url=f"{self._base_url}metadata/",
-            target_dir=str(self._targets_dir),
-            target_base_url=f"{self._base_url}targets/",
-            fetcher=Urllib3Fetcher(
-                socket_timeout=self._timeout_seconds,
-                app_user_agent="Skulk model-registry client",
-            ),
-            # Supplying an explicit bootstrap ignores an arbitrary cached
-            # root.json. python-tuf then replays its verified local root_history
-            # before consulting the network, preserving legitimate rotations.
-            bootstrap=self._embedded_root.read_bytes(),
-        )
-        updater.refresh()
+        updater = self._create_refreshed_updater()
         target = updater.get_targetinfo("v1/catalog.json")
         if target is None:
             raise ValueError("signed repository has no v1/catalog.json target")

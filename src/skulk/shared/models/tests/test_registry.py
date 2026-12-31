@@ -2,6 +2,8 @@
 """Tests for signed registry loading and artifact identity separation."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import re
 import threading
@@ -11,11 +13,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from anyio import Path as AsyncPath
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+from tuf.api.exceptions import DownloadHTTPError
 
 import skulk.download.download_utils as download_utils
 import skulk.shared.constants as constants_module
 import skulk.shared.models.model_cards as model_cards_module
 import skulk.shared.models.registry as registry_module
+from skulk.security.pq_companion import PqRoot, context_bytes, signed_message
 from skulk.shared.models.model_cards import (
     ModelCard,
     ModelTask,
@@ -2730,3 +2735,238 @@ def test_a_malformed_tasks_value_skips_only_that_card(tasks: object) -> None:
         "org/after-it",
     ]
     assert any("card_" + "m" * 52 in line and "skipped" in line for line in warnings)
+
+
+# Post-quantum companion checks on the registry feed. Test keys only.
+_PQ_BASE = "https://registry.example/"
+_PQ_TRUSTED = {
+    "root": b'{"signed": {"_type": "root", "version": 2}}',
+    "snapshot": b'{"signed": {"_type": "snapshot", "version": 40}}',
+    "targets": b'{"signed": {"_type": "targets", "version": 41}}',
+    "timestamp": b'{"signed": {"_type": "timestamp", "version": 90}}',
+}
+
+
+def _pq_key(label: str) -> MLDSA65PrivateKey:
+    return MLDSA65PrivateKey.from_seed_bytes(
+        hashlib.sha256(b"foxlight pq TEST ONLY key: " + label.encode()).digest()
+    )
+
+
+def _pq_kid(key: MLDSA65PrivateKey) -> str:
+    return hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest()
+
+
+def _pq_public(key: MLDSA65PrivateKey) -> str:
+    return base64.b64encode(key.public_key().public_bytes_raw()).decode()
+
+
+def _pq_companion(
+    name: str, data: bytes, key: MLDSA65PrivateKey, purpose: str = "companion"
+) -> bytes:
+    context = context_bytes("policy" if purpose == "policy" else "companion")
+    signature = key.sign(signed_message(name, data), context)
+    return json.dumps(
+        {
+            "format": "foxlight-pq-companion-v1",
+            "name": name,
+            "signatures": [
+                {
+                    "algorithm": "ml-dsa-65",
+                    "keyid": _pq_kid(key),
+                    "sig": base64.b64encode(signature).decode(),
+                }
+            ],
+        }
+    ).encode()
+
+
+def _pq_root() -> PqRoot:
+    root = _pq_key("root")
+    return PqRoot.model_validate(
+        {
+            "format": "skulk-pq-root-v1",
+            "feed": "registry.example",
+            "threshold": 1,
+            "keys": {
+                _pq_kid(root): {"algorithm": "ml-dsa-65", "public": _pq_public(root)}
+            },
+        }
+    )
+
+
+def _pq_served(
+    *, required: bool, version: int = 1, timestamp: bool = False
+) -> dict[str, bytes]:
+    """A feed's policy and one companion per trusted role, as served."""
+    root, online = _pq_key("root"), _pq_key("online")
+    role = {"keyids": [_pq_kid(online)], "threshold": 1}
+    roles: dict[str, object] = {
+        "root": {"keyids": [_pq_kid(root)], "threshold": 1},
+        "targets": role,
+        "snapshot": role,
+    }
+    if timestamp:
+        roles["timestamp"] = role
+    policy = json.dumps(
+        {
+            "format": "foxlight-pq-policy-v1",
+            "feed": "registry.example",
+            "version": version,
+            "expires": "2031-01-01T00:00:00Z",
+            "required": required,
+            "keys": {
+                _pq_kid(root): {"algorithm": "ml-dsa-65", "public": _pq_public(root)},
+                _pq_kid(online): {
+                    "algorithm": "ml-dsa-65",
+                    "public": _pq_public(online),
+                },
+            },
+            "roles": roles,
+        }
+    ).encode()
+    served = {
+        f"{_PQ_BASE}pq/policy.json": policy,
+        f"{_PQ_BASE}pq/policy.json.mldsa": _pq_companion(
+            "pq/policy.json", policy, root, "policy"
+        ),
+    }
+    names = {
+        "root": "2.root.json",
+        "snapshot": "40.snapshot.json",
+        "targets": "41.targets.json",
+        "timestamp": "90.timestamp.json",
+    }
+    for role_name, name in names.items():
+        signer = root if role_name == "root" else online
+        served[f"{_PQ_BASE}metadata/{name}.mldsa"] = _pq_companion(
+            name, _PQ_TRUSTED[role_name], signer
+        )
+    return served
+
+
+def _pq_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, served: dict[str, bytes]
+) -> tuple[TufRegistryClient, list[str]]:
+    payload_path = tmp_path / "downloaded.json"
+    payload_path.write_bytes(_catalog_payload())
+    metadata_dir = tmp_path / "cache" / "metadata"
+    fetched: list[str] = []
+
+    class TrustedUpdater:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def refresh(self) -> None:
+            metadata_dir.mkdir(parents=True, exist_ok=True)
+            for role, data in _PQ_TRUSTED.items():
+                (metadata_dir / f"{role}.json").write_bytes(data)
+
+        def get_targetinfo(self, target_path: str) -> object | None:
+            return object() if target_path == "v1/catalog.json" else None
+
+        def download_target(self, _: object) -> str:
+            return str(payload_path)
+
+    class ServedFetcher:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def download_bytes(self, url: str, max_length: int) -> bytes:
+            fetched.append(url)
+            data = served.get(url)
+            if data is None:
+                raise DownloadHTTPError("not found", 404)
+            assert len(data) <= max_length
+            return data
+
+    monkeypatch.setattr(registry_module, "Updater", TrustedUpdater)
+    monkeypatch.setattr(registry_module, "Urllib3Fetcher", ServedFetcher)
+    root = tmp_path / "root.json"
+    root.write_text("{}")
+    client = TufRegistryClient(
+        base_url=_PQ_BASE,
+        cache_dir=tmp_path / "cache",
+        embedded_root=root,
+        timeout_seconds=1,
+        max_stale_days=30,
+        pq_root=_pq_root(),
+    )
+    return client, fetched
+
+
+def test_registry_loads_without_a_policy_while_optional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, fetched = _pq_client(tmp_path, monkeypatch, {})
+    assert client.load_catalog(registry_model_cards).snapshot_id == "snapshot_1_test"
+    # No usable policy: no companion is fetched at all.
+    assert fetched == [f"{_PQ_BASE}pq/policy.json", f"{_PQ_BASE}pq/policy.json.mldsa"]
+
+
+def test_registry_verifies_companions_when_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, fetched = _pq_client(tmp_path, monkeypatch, _pq_served(required=True))
+    assert client.load_catalog(registry_model_cards).snapshot_id == "snapshot_1_test"
+    assert f"{_PQ_BASE}metadata/41.targets.json.mldsa" in fetched
+    # The timestamp role is unassigned, so its companion is never fetched.
+    assert f"{_PQ_BASE}metadata/90.timestamp.json.mldsa" not in fetched
+    # A second refresh of the same bytes reuses the verified companions.
+    fetched.clear()
+    client.load_catalog(registry_model_cards)
+    assert not [url for url in fetched if url.startswith(f"{_PQ_BASE}metadata/")]
+
+
+def test_registry_refuses_a_missing_companion_once_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _pq_served(required=True)
+    del served[f"{_PQ_BASE}metadata/41.targets.json.mldsa"]
+    client, _ = _pq_client(tmp_path, monkeypatch, served)
+    with pytest.raises(RegistryUnavailableError):
+        client.load_catalog(registry_model_cards)
+
+
+def test_registry_reports_a_missing_companion_while_optional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _pq_served(required=False)
+    del served[f"{_PQ_BASE}metadata/41.targets.json.mldsa"]
+    client, _ = _pq_client(tmp_path, monkeypatch, served)
+    assert client.load_catalog(registry_model_cards).snapshot_id == "snapshot_1_test"
+
+
+def test_registry_keeps_requiring_after_the_policy_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _pq_served(required=True)
+    client, _ = _pq_client(tmp_path, monkeypatch, served)
+    client.load_catalog(registry_model_cards)
+    served.clear()
+    restarted, _ = _pq_client(tmp_path, monkeypatch, served)
+    # The verified copy stays readable; no new metadata is accepted.
+    assert restarted.load_catalog(registry_model_cards).snapshot_id == "snapshot_1_test"
+    with pytest.raises(Exception, match="requires post-quantum"):
+        restarted._create_refreshed_updater()
+
+
+def test_registry_checks_the_timestamp_when_the_policy_assigns_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = _pq_served(required=True, timestamp=True)
+    del served[f"{_PQ_BASE}metadata/90.timestamp.json.mldsa"]
+    client, _ = _pq_client(tmp_path, monkeypatch, served)
+    with pytest.raises(RegistryUnavailableError):
+        client.load_catalog(registry_model_cards)
+
+
+def test_production_registry_client_carries_the_embedded_pq_root() -> None:
+    expected_root = "b48220c12f236b496ebcc1eb9784a190a5b8d2245eca4ea89914c46ebf68d50a"
+    if constants_module.SKULK_MODEL_REGISTRY_URL.rstrip("/") != (
+        constants_module.FOXLIGHT_MODEL_REGISTRY_URL.rstrip("/")
+    ):
+        pytest.skip("test environment points at another registry")
+    pq_root = model_cards_module._registry_client._pq_root
+    assert pq_root is not None
+    assert set(pq_root.trusted_keys()) == {expected_root}

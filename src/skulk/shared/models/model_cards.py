@@ -48,6 +48,7 @@ from pydantic import (
 )
 from tomlkit.exceptions import TOMLKitError
 
+from skulk.security.pq_companion import load_embedded_root
 from skulk.shared.backends import (
     ACE_STEP_COMPUTE_BACKENDS,
     AUDIO_CPP_COMPUTE_BACKENDS,
@@ -57,6 +58,7 @@ from skulk.shared.backends import (
     expand_engine_backends,
 )
 from skulk.shared.constants import (
+    FOXLIGHT_MODEL_REGISTRY_URL,
     SKULK_CUSTOM_MODEL_CARDS_DIR,
     SKULK_ENABLE_IMAGE_MODELS,
     SKULK_ENABLE_VIDEO_MODELS,
@@ -250,6 +252,14 @@ _registry_client = TufRegistryClient(
     embedded_root=EMBEDDED_REGISTRY_ROOT,
     timeout_seconds=SKULK_MODEL_REGISTRY_TIMEOUT_SECONDS,
     max_stale_days=SKULK_MODEL_REGISTRY_MAX_STALE_DAYS,
+    # The embedded post-quantum root belongs to the Foxlight registry only. A
+    # node pointed at another registry has no post-quantum root for it.
+    pq_root=(
+        load_embedded_root("registry")
+        if SKULK_MODEL_REGISTRY_URL.rstrip("/")
+        == FOXLIGHT_MODEL_REGISTRY_URL.rstrip("/")
+        else None
+    ),
 )
 
 
