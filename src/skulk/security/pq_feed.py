@@ -221,9 +221,14 @@ def enforce(feed: str, result: PqCheckResult) -> PqCheckResult:
         raise PqRequiredError(
             f"{feed} requires post-quantum signatures: {result.detail}"
         )
-    logger.warning(
-        f"{feed} post-quantum check not satisfied (optional): {result.detail}"
-    )
+    if result.outcome == "no_policy":
+        # The normal state of a feed that has not started publishing
+        # companions; repeating it on every refresh would only be noise.
+        logger.debug(f"{feed} post-quantum check skipped: {result.detail}")
+    else:
+        logger.warning(
+            f"{feed} post-quantum check not satisfied (optional): {result.detail}"
+        )
     return result
 
 

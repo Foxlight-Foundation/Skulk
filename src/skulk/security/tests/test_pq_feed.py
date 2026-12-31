@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+from loguru import logger
 
 from skulk.security.pq_companion import (
     POLICY_PATH,
@@ -198,10 +199,16 @@ def _guard(tmp_path: Path) -> PqFeedGuard:
 
 def test_guard_reports_optional_failures_without_raising(tmp_path: Path) -> None:
     guard = _guard(tmp_path)
-    guard.accept_policy(None, None)
-    assert (
-        guard.check("targets", "9.targets.json", TARGETS, None).outcome == "no_policy"
-    )
+    records: list[str] = []
+    sink = logger.add(lambda message: records.append(message.record["level"].name))
+    try:
+        guard.accept_policy(None, None)
+        outcome = guard.check("targets", "9.targets.json", TARGETS, None).outcome
+    finally:
+        logger.remove(sink)
+    assert outcome == "no_policy"
+    # No policy is the normal state before a feed publishes one: debug only.
+    assert "WARNING" not in records
 
 
 def test_guard_refuses_everything_unverified_once_required(tmp_path: Path) -> None:
