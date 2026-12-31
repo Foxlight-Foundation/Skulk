@@ -14,6 +14,7 @@ from skulk.doctor.checks import (
     _check_capability_conflicts,
     _check_engine_available,
     _check_hf_token,
+    _check_post_quantum_tls,
     _check_vllm_prerequisites,
     run_checks,
 )
@@ -37,16 +38,12 @@ def test_engine_available_fails_on_bare_linux(
 ) -> None:
     # Hermetic: the dormant-engine lookup must not see a real managed install
     # or wheel on the developer machine.
-    monkeypatch.setattr(
-        "skulk.provisioning.llama_server.SKULK_ENGINES_DIR", tmp_path
-    )
+    monkeypatch.setattr("skulk.provisioning.llama_server.SKULK_ENGINES_DIR", tmp_path)
 
     def _no_wheel(vendor: str, facts: NodeFacts) -> tuple[Path, Path | None] | None:
         return None
 
-    monkeypatch.setattr(
-        "skulk.provisioning.llama_server.wheel_llama_server", _no_wheel
-    )
+    monkeypatch.setattr("skulk.provisioning.llama_server.wheel_llama_server", _no_wheel)
     results = _check_engine_available(make_facts())
     assert [r.verdict for r in results] == ["fail"]
     assert "management" in results[0].consequence
@@ -70,9 +67,7 @@ def test_engine_available_ok_with_dormant_wheel(
 
         return LlamaServerDeviceProbe(outcome="devices", computes=("cuda",))
 
-    monkeypatch.setattr(
-        "skulk.facts.probe.probe_llama_server_devices", _probe_ok
-    )
+    monkeypatch.setattr("skulk.facts.probe.probe_llama_server_devices", _probe_ok)
     results = _check_engine_available(make_facts(gpus=(NVIDIA_A40,)))
     assert [r.verdict for r in results] == ["ok"]
     assert str(shim) in results[0].detail
@@ -118,9 +113,7 @@ def test_engine_available_flags_cpu_only_dormant_on_gpu_node(
 
         return LlamaServerDeviceProbe(outcome="devices", computes=())
 
-    monkeypatch.setattr(
-        "skulk.facts.probe.probe_llama_server_devices", _probe_cpu_only
-    )
+    monkeypatch.setattr("skulk.facts.probe.probe_llama_server_devices", _probe_cpu_only)
     results = _check_engine_available(make_facts(gpus=(NVIDIA_A40,)))
     assert [r.verdict for r in results] == ["ok", "fail"]
     assert "gpu_serving_disabled" in results[1].title
@@ -229,9 +222,7 @@ def test_models_storage_fails_when_path_is_a_file(
 
     squatter = tmp_path / "models"
     squatter.write_text("not a directory")
-    monkeypatch.setattr(
-        "skulk.shared.constants.SKULK_MODELS_DIR", squatter
-    )
+    monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", squatter)
     results = checks_module._check_models_storage(make_facts(platform="darwin"))
     assert [r.verdict for r in results] == ["fail"]
     assert "not a directory" in results[0].detail
@@ -283,14 +274,10 @@ def _present_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """
     config_path = tmp_path / "skulk.yaml"
     _ = config_path.write_text("{}\n")
-    monkeypatch.setattr(
-        "skulk.store.config.resolve_config_path", lambda: config_path
-    )
+    monkeypatch.setattr("skulk.store.config.resolve_config_path", lambda: config_path)
 
 
-def test_hf_token_ok_from_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_hf_token_ok_from_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _clear_token_env(monkeypatch, tmp_path)
     monkeypatch.setenv("HF_TOKEN", "hf_secret")
     results = _check_hf_token(make_facts())
@@ -560,7 +547,6 @@ def _include_dir_returning(include: Path | None) -> Callable[[str], Path | None]
     return _resolve
 
 
-
 def _vllm_facts(tmp_path: Path) -> NodeFacts:
     """Facts describing a node with a usable vLLM binary at a real path."""
     from skulk.shared.types.node_facts import EngineBinaryFact
@@ -661,9 +647,7 @@ def test_vllm_interpreter_falls_back_to_the_console_script_shebang(
     script.parent.mkdir(parents=True)
     # A raw Unix shebang cannot name an interpreter path containing spaces.
     # Keep that tiny fixture valid even when pytest's own base directory has them.
-    with TemporaryDirectory(
-        prefix="skulk-doctor-interpreter-", dir="/tmp"
-    ) as root:
+    with TemporaryDirectory(prefix="skulk-doctor-interpreter-", dir="/tmp") as root:
         interpreter = Path(root) / "real-python"
         _ = interpreter.write_text("")
         _ = script.write_text(f"#!{interpreter}\nprint('x')\n")
@@ -747,7 +731,9 @@ def test_vllm_prerequisites_check_is_registered() -> None:
     assert any(check.check_id == "vllm-prerequisites" for check in REGISTRY)
 
 
-def test_comfy_engine_check_verdicts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_comfy_engine_check_verdicts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     import skulk.doctor.checks as checks_module
     import skulk.provisioning.comfy as comfy_module
     from skulk.facts.testing import NVIDIA_A40, make_facts, ok_bin
@@ -757,7 +743,9 @@ def test_comfy_engine_check_verdicts(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     monkeypatch.delenv("SKULK_NO_ENGINE_AUTOPROVISION", raising=False)
     gpu = make_facts(gpus=(NVIDIA_A40,))
 
-    monkeypatch.setattr(checks_module, "SKULK_ENABLE_VIDEO_MODELS", False, raising=False)
+    monkeypatch.setattr(
+        checks_module, "SKULK_ENABLE_VIDEO_MODELS", False, raising=False
+    )
     monkeypatch.setattr("skulk.shared.constants.SKULK_ENABLE_VIDEO_MODELS", False)
     monkeypatch.setattr(comfy_module, "_video_models_enabled", lambda: False)
     disabled = checks_module._check_comfy_engine(gpu)
@@ -775,7 +763,11 @@ def test_comfy_engine_check_verdicts(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert "first time a video model is placed" in pending[0].detail
 
     configured = gpu.model_copy(
-        update={"comfy_binary": ok_bin("SKULK_COMFY_BIN"), "comfy_root": "/opt/ComfyUI", "comfy_root_state": "ok"}
+        update={
+            "comfy_binary": ok_bin("SKULK_COMFY_BIN"),
+            "comfy_root": "/opt/ComfyUI",
+            "comfy_root_state": "ok",
+        }
     )
     live = checks_module._check_comfy_engine(configured)
     assert live[0].verdict == "ok" and "comfy-cuda" in live[0].detail
@@ -785,10 +777,18 @@ def test_comfy_engine_check_verdicts(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     overridden = checks_module._check_comfy_engine(configured)
     assert "comfy-cuda=custom-build" in overridden[0].detail
     monkeypatch.delenv("SKULK_ENGINE_BUILDS")
-    root_only = gpu.model_copy(update={"comfy_root": "/opt/ComfyUI", "comfy_root_state": "ok"})
+    root_only = gpu.model_copy(
+        update={"comfy_root": "/opt/ComfyUI", "comfy_root_state": "ok"}
+    )
     assert checks_module._check_comfy_engine(root_only)[0].verdict == "fail"
 
-    broken = gpu.model_copy(update={"comfy_binary": ok_bin("SKULK_COMFY_BIN"), "comfy_root": "/nowhere", "comfy_root_state": "missing"})
+    broken = gpu.model_copy(
+        update={
+            "comfy_binary": ok_bin("SKULK_COMFY_BIN"),
+            "comfy_root": "/nowhere",
+            "comfy_root_state": "missing",
+        }
+    )
     assert checks_module._check_comfy_engine(broken)[0].verdict == "fail"
 
     no_wheels = make_facts().model_copy(update={"platform": "linux"})
@@ -832,6 +832,7 @@ def test_installed_card_records_flag_complete_models_without_one(
 
     root = tmp_path / "models"
     root.mkdir()
+
     def only_this_root(_staging_root: Path | None) -> tuple[Path, ...]:
         return (root,)
 
@@ -848,9 +849,7 @@ def test_installed_card_records_flag_complete_models_without_one(
     partial.mkdir()
     (partial / "model.safetensors.partial").write_bytes(b"half")
 
-    results = checks_module._check_installed_card_records(
-        make_facts(platform="darwin")
-    )
+    results = checks_module._check_installed_card_records(make_facts(platform="darwin"))
 
     assert [r.verdict for r in results] == ["degraded"]
     assert "7 complete models without a card record" in results[0].detail
@@ -866,6 +865,7 @@ def test_installed_card_records_pass_when_nothing_is_unrecorded(
 
     root = tmp_path / "models"
     root.mkdir()
+
     def only_this_root(_staging_root: Path | None) -> tuple[Path, ...]:
         return (root,)
 
@@ -874,9 +874,7 @@ def test_installed_card_records_pass_when_nothing_is_unrecorded(
     )
     monkeypatch.setattr(checks_module, "_configured_store_roots", tuple)
 
-    results = checks_module._check_installed_card_records(
-        make_facts(platform="darwin")
-    )
+    results = checks_module._check_installed_card_records(make_facts(platform="darwin"))
 
     assert [r.verdict for r in results] == ["ok"]
     assert results[0].detail == "0 installed models, each with its card record"
@@ -894,9 +892,7 @@ def test_installed_card_records_include_the_configured_staging_cache(
     staged.mkdir(parents=True)
     (staged / "config.json").write_text("{}")
     (staged / "model.safetensors").write_bytes(b"weights")
-    monkeypatch.setattr(
-        "skulk.shared.constants.SKULK_MODELS_DIR", tmp_path / "models"
-    )
+    monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", tmp_path / "models")
     monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_PATH", None)
     _present_config(monkeypatch, tmp_path)
     config = SkulkConfig(
@@ -908,9 +904,7 @@ def test_installed_card_records_include_the_configured_staging_cache(
     )
     monkeypatch.setattr("skulk.store.config.load_skulk_config", lambda: config)
 
-    results = checks_module._check_installed_card_records(
-        make_facts(platform="darwin")
-    )
+    results = checks_module._check_installed_card_records(make_facts(platform="darwin"))
 
     assert [r.verdict for r in results] == ["degraded"]
     assert "org--staged" in results[0].detail
@@ -961,9 +955,7 @@ def test_installed_card_records_include_the_canonical_store_and_every_staging_pa
     override_cache = tmp_path / "override-cache"
     legacy(store, "org--canonical")
     legacy(override_cache, "org--overridden")
-    monkeypatch.setattr(
-        "skulk.shared.constants.SKULK_MODELS_DIR", tmp_path / "models"
-    )
+    monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", tmp_path / "models")
     monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_PATH", None)
     _present_config(monkeypatch, tmp_path)
     config = SkulkConfig(
@@ -980,12 +972,37 @@ def test_installed_card_records_include_the_canonical_store_and_every_staging_pa
     )
     monkeypatch.setattr("skulk.store.config.load_skulk_config", lambda: config)
 
-    results = checks_module._check_installed_card_records(
-        make_facts(platform="darwin")
-    )
+    results = checks_module._check_installed_card_records(make_facts(platform="darwin"))
 
     assert [r.verdict for r in results] == ["degraded"]
     assert "2 complete models without a card record" in results[0].detail
     assert "org--canonical" in results[0].detail
     assert "org--overridden" in results[0].detail
 
+
+def test_post_quantum_tls_ok_with_openssl_3_5() -> None:
+    results = _check_post_quantum_tls(
+        make_facts(platform="darwin"),
+        library="OpenSSL 3.5.5 27 Jan 2026",
+        version=(3, 5, 5),
+    )
+    assert [r.verdict for r in results] == ["ok"]
+    assert "X25519MLKEM768" in results[0].detail
+
+
+@pytest.mark.parametrize(
+    ("library", "version"),
+    [("OpenSSL 3.0.13 30 Jan 2024", (3, 0, 13)), ("LibreSSL 3.3.6", (3, 3, 6))],
+)
+def test_post_quantum_tls_degraded_without_hybrid_support(
+    library: str, version: tuple[int, ...]
+) -> None:
+    results = _check_post_quantum_tls(
+        make_facts(platform="linux"), library=library, version=version
+    )
+    assert [r.verdict for r in results] == ["degraded"]
+    assert results[0].consequence and results[0].remediation
+
+
+def test_post_quantum_tls_reads_this_interpreter() -> None:
+    assert len(_check_post_quantum_tls(make_facts(platform="darwin"))) == 1

@@ -21,7 +21,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast, final, get_args
+from typing import TYPE_CHECKING, Final, Literal, cast, final, get_args
 
 from pydantic import ConfigDict
 
@@ -1285,6 +1285,66 @@ def _check_vllm_prerequisites(facts: NodeFacts) -> Sequence[CheckResult]:
 
 # --- registry --------------------------------------------------------------
 
+
+# --- post-quantum TLS ------------------------------------------------------
+
+_HYBRID_OPENSSL: Final = (3, 5)
+"""First OpenSSL release whose default TLS 1.3 groups put X25519MLKEM768 first."""
+
+
+def _check_post_quantum_tls(
+    facts: NodeFacts,
+    *,
+    library: str | None = None,
+    version: tuple[int, ...] | None = None,
+) -> Sequence[CheckResult]:
+    """Whether this node's Python TLS offers hybrid post-quantum key exchange.
+
+    The phone link's inner TLS listener, and every HTTPS client in Skulk's
+    Python runtime, use the interpreter's TLS library with its default key
+    exchange groups. OpenSSL 3.5 and later offer X25519MLKEM768 first, so
+    recorded traffic stays confidential even if X25519 alone is broken.
+
+    Args:
+        facts: Unused; the TLS library is a property of this interpreter.
+        library: The TLS library name, injectable for tests.
+        version: Its version numbers, injectable for tests.
+    """
+    del facts
+    import ssl
+
+    check_id = "post-quantum-tls"
+    title = "Post-quantum TLS key exchange"
+    name = library if library is not None else ssl.OPENSSL_VERSION
+    numbers = version if version is not None else tuple(ssl.OPENSSL_VERSION_INFO[:3])
+    if name.startswith("OpenSSL") and numbers[:2] >= _HYBRID_OPENSSL:
+        return [
+            _ok(
+                check_id,
+                title,
+                f"{name}: TLS 1.3 offers hybrid X25519MLKEM768 key exchange by default",
+            )
+        ]
+    return [
+        CheckResult(
+            check_id=check_id,
+            title=title,
+            verdict="degraded",
+            detail=f"{name} does not offer hybrid post-quantum key exchange by default",
+            consequence=(
+                "the phone link's inner TLS and this node's HTTPS connections use "
+                "classical key exchange only, so recorded traffic stays private "
+                "only while X25519 holds"
+            ),
+            remediation=(
+                "update Skulk to a release whose bundled Python links OpenSSL 3.5 "
+                "or newer; a source install can use uv's managed Python 3.13, "
+                "which does"
+            ),
+        )
+    ]
+
+
 REGISTRY: tuple[DoctorCheck, ...] = (
     DoctorCheck(
         check_id="engine-available",
@@ -1419,6 +1479,20 @@ REGISTRY: tuple[DoctorCheck, ...] = (
             "fails every engine start with an InductorError."
         ),
         run=_check_vllm_prerequisites,
+    ),
+    DoctorCheck(
+        check_id="post-quantum-tls",
+        title="Post-quantum TLS key exchange",
+        docs=(
+            "Reports whether this node's Python TLS library offers the hybrid "
+            "post-quantum key exchange X25519MLKEM768 by default (OpenSSL 3.5 or "
+            "newer). The phone link's inner TLS listener and every HTTPS client "
+            "in the Python runtime use it. Without it, connections fall back to "
+            "classical key exchange, and recorded traffic stays private only "
+            "while X25519 holds. The Zenoh data plane carries its own hybrid "
+            "provider and does not depend on this."
+        ),
+        run=_check_post_quantum_tls,
     ),
 )
 
