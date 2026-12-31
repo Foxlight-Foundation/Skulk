@@ -71,4 +71,4 @@ zeroize = "1.8"
 [dev-dependencies]
 # Certificate-chain verification in the trust derivation tests, with the same
 # provider zenoh's TLS link uses.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std"] }

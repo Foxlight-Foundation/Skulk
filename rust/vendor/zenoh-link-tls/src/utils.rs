@@ -22,6 +22,7 @@ use std::{
 };
 
 use rustls::{
+    crypto::{aws_lc_rs, CryptoProvider},
     pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor},
     server::WebPkiClientVerifier,
     version::TLS13,
@@ -45,6 +46,24 @@ use zenoh_protocol::core::{
     parameters,
 };
 use zenoh_result::{bail, zerror, ZError, ZResult};
+
+/// The rustls provider for every data-plane TLS link (Skulk).
+///
+/// aws-lc-rs with the hybrid post-quantum group X25519MLKEM768 preferred, so
+/// recorded data-plane traffic stays confidential even if X25519 alone is
+/// broken. The classical groups stay listed after it: a peer whose build
+/// lacks the hybrid negotiates X25519 as before (one extra round trip), so a
+/// mixed fleet keeps working.
+pub(crate) fn data_plane_provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        aws_lc_rs::kx_group::X25519MLKEM768,
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+    ];
+    Arc::new(provider)
+}
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct TlsConfigurator;
@@ -225,28 +244,34 @@ impl<'a> TlsServerConfig<'a> {
             bail!("No private key found for TLS server.");
         }
 
-        // Install ring based rustls CryptoProvider.
-        rustls::crypto::ring::default_provider()
-            // This can be called successfully at most once in any process execution.
-            // Call this early in your process to configure which provider is used for the provider.
-            // The configuration should happen before any use of ClientConfig::builder() or ServerConfig::builder().
-            .install_default()
-            // Ignore the error here, because `rustls::crypto::ring::default_provider().install_default()` will inevitably be executed multiple times
-            // when there are multiple quic links, and all but the first execution will fail.
-            .ok();
+        // Skulk: every config below is built from `data_plane_provider()`, so
+        // the key exchange is hybrid post-quantum whichever provider another
+        // part of the process installed first. Installing it as the process
+        // default too covers helpers (such as the any-server-name verifier)
+        // that read the default; an earlier install wins and is harmless here.
+        let provider = data_plane_provider();
+        CryptoProvider::install_default((*provider).clone()).ok();
 
         let sc = if tls_server_client_auth {
             let root_cert_store = load_trust_anchors(config)?.map_or_else(
                 || Err(zerror!("Missing root certificates while mTLS is enabled.")),
                 Ok,
             )?;
-            let client_auth = WebPkiClientVerifier::builder(root_cert_store.into()).build()?;
-            ServerConfig::builder_with_protocol_versions(&[&TLS13])
+            let client_auth = WebPkiClientVerifier::builder_with_provider(
+                root_cert_store.into(),
+                provider.clone(),
+            )
+            .build()?;
+            ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&TLS13])
+                .map_err(|e| zerror!(e))?
                 .with_client_cert_verifier(client_auth)
                 .with_single_cert(certs, keys.remove(0))
                 .map_err(|e| zerror!(e))?
         } else {
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| zerror!(e))?
                 .with_no_client_auth()
                 .with_single_cert(certs, keys.remove(0))
                 .map_err(|e| zerror!(e))?
@@ -357,15 +382,13 @@ impl<'a> TlsClientConfig<'a> {
             root_cert_store.extend(custom_root_cert.roots);
         }
 
-        // Install ring based rustls CryptoProvider.
-        rustls::crypto::ring::default_provider()
-            // This can be called successfully at most once in any process execution.
-            // Call this early in your process to configure which provider is used for the provider.
-            // The configuration should happen before any use of ClientConfig::builder() or ServerConfig::builder().
-            .install_default()
-            // Ignore the error here, because `rustls::crypto::ring::default_provider().install_default()` will inevitably be executed multiple times
-            // when there are multiple quic links, and all but the first execution will fail.
-            .ok();
+        // Skulk: every config below is built from `data_plane_provider()`, so
+        // the key exchange is hybrid post-quantum whichever provider another
+        // part of the process installed first. Installing it as the process
+        // default too covers helpers (such as the any-server-name verifier)
+        // that read the default; an earlier install wins and is harmless here.
+        let provider = data_plane_provider();
+        CryptoProvider::install_default((*provider).clone()).ok();
 
         let cc = if tls_client_server_auth {
             tracing::debug!("Loading client authentication key and certificate...");
@@ -402,7 +425,9 @@ impl<'a> TlsClientConfig<'a> {
                 bail!("No private key found for TLS client.");
             }
 
-            let builder = ClientConfig::builder_with_protocol_versions(&[&TLS13]);
+            let builder = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&TLS13])
+                .map_err(|e| zerror!(e))?;
 
             if tls_server_name_verification {
                 builder
@@ -418,7 +443,9 @@ impl<'a> TlsClientConfig<'a> {
             }
             .map_err(|e| zerror!("Bad certificate/key: {}", e))?
         } else {
-            let builder = ClientConfig::builder();
+            let builder = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| zerror!(e))?;
             if tls_server_name_verification {
                 builder
                     .with_root_certificates(root_cert_store)
