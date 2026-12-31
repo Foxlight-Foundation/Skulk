@@ -266,6 +266,21 @@ class PqFeedGuard:
         """Whether this feed requires post-quantum signatures."""
         return self._state.required
 
+    def needs_companion(self, role: PqRole) -> bool:
+        """Whether checking `role` can change the outcome, so its companion is worth fetching.
+
+        False when the accepted policy assigns the role no keys, or when the
+        feed has no usable policy and is optional (the check would only report
+        the missing policy again). A required feed with no usable policy has
+        already refused in `accept_policy`.
+        """
+        if self._policy is None:
+            return self._state.required
+        try:
+            return self._policy.role_keys(role) is not None
+        except PqCompanionError:
+            return True
+
     def accept_policy(
         self, policy_bytes: bytes | None, companion_bytes: bytes | None
     ) -> PqPolicyDecision:
