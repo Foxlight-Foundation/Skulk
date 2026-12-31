@@ -19,7 +19,7 @@ two checks never race on one feed's state file.
 """
 
 import hashlib
-from collections.abc import MutableSet
+from collections.abc import Callable, MutableSet
 from pathlib import Path
 from typing import Final
 
@@ -89,7 +89,8 @@ def verify_tuf_companions(
     metadata_dir: Path,
     repository_url: str,
     verified: VerifiedCompanions,
-) -> None:
+    on_policy_accepted: Callable[[bytes, bytes], None] | None = None,
+) -> tuple[bytes, bytes] | None:
     """Check a freshly refreshed TUF repository's role files against their companions.
 
     Args:
@@ -101,6 +102,15 @@ def verify_tuf_companions(
         verified: Companions this client already verified; a companion for
             the same bytes under the same policy version is not fetched again,
             and newly verified ones are added.
+        on_policy_accepted: Called with the served policy and its companion as
+            soon as the policy is accepted, before any role is checked, so a
+            client can retain a policy whose floor has already advanced even
+            when a role check then fails.
+
+    Returns:
+        The served policy and its companion when they were accepted, so a
+        client can retain them for documents checked later under the policy's
+        `publisher` role; None when no usable policy was served.
 
     Raises:
         PqRequiredError: The feed requires post-quantum signatures and a role
@@ -108,12 +118,20 @@ def verify_tuf_companions(
         PqRollbackError: The feed served an older policy than one accepted.
     """
     guard = PqFeedGuard(root, state_path)
-    decision = guard.accept_policy(
-        fetch_optional(fetcher, f"{repository_url}{POLICY_PATH}", MAX_POLICY_BYTES),
-        fetch_optional(
-            fetcher, f"{repository_url}{POLICY_COMPANION_PATH}", MAX_COMPANION_BYTES
-        ),
+    policy_bytes = fetch_optional(
+        fetcher, f"{repository_url}{POLICY_PATH}", MAX_POLICY_BYTES
     )
+    policy_companion = fetch_optional(
+        fetcher, f"{repository_url}{POLICY_COMPANION_PATH}", MAX_COMPANION_BYTES
+    )
+    decision = guard.accept_policy(policy_bytes, policy_companion)
+    if (
+        on_policy_accepted is not None
+        and decision.policy is not None
+        and policy_bytes is not None
+        and policy_companion is not None
+    ):
+        on_policy_accepted(policy_bytes, policy_companion)
     policy_version = decision.policy.version if decision.policy is not None else 0
     for role in TUF_ROLES:
         if not guard.needs_companion(role):
@@ -131,3 +149,6 @@ def verify_tuf_companions(
         )
         if guard.check(role, name, data, companion).outcome == "verified":
             verified.add(memo)
+    if decision.policy is None or policy_bytes is None or policy_companion is None:
+        return None
+    return policy_bytes, policy_companion

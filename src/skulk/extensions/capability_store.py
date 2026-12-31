@@ -17,6 +17,7 @@ A build without the embedded root has no built-in store: the client reports
 itself unavailable and the host behaves as it did before the store existed.
 """
 
+import base64
 import contextlib
 import hashlib
 import re
@@ -40,7 +41,13 @@ from skulk.extensions.runtime_files import (
     read_private,
     write_private,
 )
-from skulk.security.pq_companion import PqRoot, load_embedded_root
+from skulk.security.pq_companion import (
+    MAX_COMPANION_BYTES,
+    MAX_POLICY_BYTES,
+    PqRoot,
+    load_embedded_root,
+)
+from skulk.security.pq_feed import PqCheckResult, PqFeedGuard, PqRollbackError
 from skulk.security.pq_tuf import verify_tuf_companions
 
 CAPABILITY_STORE_TRUST_URL: Final = "https://skulkapps.foxlight.ai/trust/"
@@ -122,6 +129,18 @@ class _RetainedTrust(BaseModel):
     verified_at: int = Field(gt=0, description="Unix time the document was verified.")
 
 
+_RETAINED_POLICY_BYTES: Final = 4 * (MAX_POLICY_BYTES + MAX_COMPANION_BYTES) // 3 + 4096
+"""Read bound for the retained policy: both documents base64-encoded, plus JSON."""
+
+
+class _RetainedPqPolicy(BaseModel):
+    """The store's last accepted post-quantum policy, verified again on every use."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    policy: str = Field(description="Base64 of the policy bytes as served.")
+    companion: str = Field(description="Base64 of the policy companion as served.")
+
+
 @final
 class StoreTrustClient:
     """Verify, renew and retain the built-in store's publisher trust.
@@ -187,6 +206,8 @@ class StoreTrustClient:
         self.trust_target = trust_target
         self.retained_path = cache_dir / _retained_name(trust_target)
         self._pq_root_setting = pq_root
+        self._pq_state_path = cache_dir / "pq" / "store-state.json"
+        self._pq_policy_path = cache_dir / "pq" / "store-policy.json"
         self._pq_verified: set[tuple[int, str, str]] = set()
 
     @property
@@ -296,10 +317,13 @@ class StoreTrustClient:
             verify_tuf_companions(
                 fetcher,
                 root=pq_root,
-                state_path=self.cache_dir / "pq" / "store-state.json",
+                state_path=self._pq_state_path,
                 metadata_dir=metadata,
                 repository_url=self.base_url,
                 verified=self._pq_verified,
+                # Retained as soon as it is accepted: its floor may already
+                # have moved past the previously retained policy.
+                on_policy_accepted=self._retain_pq_policy,
             )
         target = updater.get_targetinfo(self.trust_target)
         if target is None:
@@ -332,6 +356,94 @@ class StoreTrustClient:
                 .encode(),
             )
         return trust
+
+    def check_publisher_document(
+        self, name: str, document: bytes, companion: bytes | None
+    ) -> PqCheckResult:
+        """Check a store publisher's document against its post-quantum companion.
+
+        Catalogs, runtime releases and engine documents are signed outside
+        TUF, so their companions are checked under the `publisher` role of the
+        store policy this client last accepted (retained at each refresh and
+        verified again against the embedded root here).
+
+        Args:
+            name: The document's served name: host and path, for example
+                ``skulkapps.foxlight.ai/catalog/catalog-v4.json``.
+            document: The exact served bytes.
+            companion: The served ``.mldsa`` companion, or None if absent.
+
+        Returns:
+            The check result; anything but ``verified`` is only reported while
+            the store's policy is optional.
+
+        Raises:
+            PqRequiredError: The store requires post-quantum signatures and the
+                document lacks a valid one, or no usable policy is retained.
+        """
+        guard = self._publisher_guard()
+        if guard is None:
+            return PqCheckResult(
+                "no_policy", False, "no post-quantum root for this store"
+            )
+        return guard.check("publisher", name, document, companion)
+
+    def needs_publisher_companion(self) -> bool:
+        """Whether a publisher document's companion is worth fetching now.
+
+        False when this store has no post-quantum root, or its retained policy
+        assigns no publisher keys and is optional, so the check could only
+        report the same thing again.
+
+        Raises:
+            PqRequiredError: The store requires post-quantum signatures and no
+                usable policy is retained.
+        """
+        guard = self._publisher_guard()
+        return guard is not None and guard.needs_companion("publisher")
+
+    def _publisher_guard(self) -> PqFeedGuard | None:
+        """A guard holding the retained store policy, or None without a root.
+
+        Raises:
+            PqRequiredError: The store requires post-quantum signatures and no
+                usable policy is retained.
+        """
+        root = self._pq_root()
+        if root is None:
+            return None
+        policy_bytes: bytes | None = None
+        policy_companion: bytes | None = None
+        try:
+            retained = _RetainedPqPolicy.model_validate_json(
+                read_private(self._pq_policy_path, _RETAINED_POLICY_BYTES)
+            )
+            policy_bytes = base64.b64decode(retained.policy, validate=True)
+            policy_companion = base64.b64decode(retained.companion, validate=True)
+        except (OSError, ValueError):
+            pass
+        guard = PqFeedGuard(root, self._pq_state_path)
+        try:
+            guard.accept_policy(policy_bytes, policy_companion)
+        except PqRollbackError:
+            # The retained policy is older than the state, from a crash between
+            # writing the state and retaining the policy. Not an attack: treat
+            # it as no usable policy until the next refresh retains it again.
+            guard.accept_policy(None, None)
+        return guard
+
+    def _retain_pq_policy(self, policy: bytes, companion: bytes) -> None:
+        """Keep the accepted policy for publisher documents checked between refreshes."""
+        private_directory(self._pq_policy_path.parent)
+        write_private(
+            self._pq_policy_path,
+            _RetainedPqPolicy(
+                policy=base64.b64encode(policy).decode(),
+                companion=base64.b64encode(companion).decode(),
+            )
+            .model_dump_json()
+            .encode(),
+        )
 
     def _pq_root(self) -> PqRoot | None:
         """The post-quantum root this client checks the store's metadata against."""
