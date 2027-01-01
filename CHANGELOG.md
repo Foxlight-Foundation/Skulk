@@ -7,6 +7,16 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.6.2] - Unreleased
+
+- Update managed llama.cpp and its RPC companion to b13865 so compatible
+  GGUF workers can load Muse Glimmer 1.5 with its vision projector.
+- Keep failed model starts visible in the dashboard after the card disappears.
+  The Model Store and compatible Sovereign clients can explain an unsupported
+  projector or architecture, a memory shortage, a timeout or an engine exit.
+- Stop retrying a known unsupported architecture or projector. Preserve the
+  original diagnosis instead of guessing that the computer ran out of memory.
+
 ## [2.6.1] - 2026-12-28
 
 - Sovereign can check and save newer OpenFace archives, including large

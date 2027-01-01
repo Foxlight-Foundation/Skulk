@@ -307,7 +307,30 @@ async def test_sovereign_observes_correlated_master_refusal(tmp_path: Path) -> N
     assert (await service._observe("other")).state == "starting"
     reply = await service._observe("matching")
     assert reply.state == "failed"
+    assert reply.reason == "placement_failed"
     assert "Internal reason" not in reply.model_dump_json()
+
+    from skulk.shared.load_failure import LoadFailure
+
+    for message, expected in [
+        (LoadFailure.PROJECTOR.message, "unsupported_projector"),
+        (LoadFailure.PROJECTOR.message + " /private/model", "runner_crashed"),
+    ]:
+        api.state = State(
+            instance_failures=(
+                InstanceFailure(
+                    instance_id=failed,
+                    model_id=ModelId("test/model"),
+                    error_code="runner_crashed",
+                    error_message=message,
+                    recorded_at=datetime.now(UTC),
+                ),
+            )
+        )
+        reply = await service._observe("matching")
+        assert reply.state == "failed" and reply.reason == expected
+        assert message not in reply.model_dump_json()
+    assert "reason" not in (await service._observe("other")).model_dump()
 
 
 @pytest.mark.asyncio
@@ -701,6 +724,26 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
                         Progress.model_validate_json(result.content).state == "starting"
                     )
                     assert not host.store.list_models()
+                    from skulk.shared.load_failure import LoadFailure
+                    from skulk.shared.types.worker.runners import RunnerFailed
+
+                    for diagnosis, phase in [
+                        (LoadFailure.STARTUP, "starting"),
+                        (LoadFailure.PROJECTOR, "failed"),
+                    ]:
+                        api.state = State(
+                            instances={instance.instance_id: instance},
+                            runners={
+                                runner: RunnerFailed(error_message=diagnosis.message)
+                                for runner in instance.shard_assignments.runner_to_shard
+                            },
+                        )
+                        observed = await browser.post(root + "/status", json=operation)
+                        progress = Progress.model_validate_json(observed.content)
+                        assert progress.state == phase
+                        assert progress.reason == (
+                            diagnosis if phase == "failed" else None
+                        )
                     api.state = State(
                         instances={instance.instance_id: instance},
                         runners={

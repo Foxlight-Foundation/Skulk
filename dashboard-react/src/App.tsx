@@ -25,6 +25,7 @@ import { TopologyGraph } from './components/topology/TopologyGraph';
 // ClusterWarnings replaced by inline header warning indicator
 import { ConnectionBanner } from './components/status/ConnectionBanner';
 import { RestartRecoveryBanner } from './components/status/RestartRecoveryBanner';
+import { PlacementFailures } from './components/status/PlacementFailures';
 import { ToastContainer } from './components/status/ToastContainer';
 import { NetworkMesh } from './components/common/NetworkMesh';
 import { SceneBackdrop } from './components/common/SceneBackdrop';
@@ -156,6 +157,8 @@ export function App() {
     connected,
     downloads,
     instances,
+    instanceFailures,
+    instanceFailureDetails,
     runners,
     nodeThunderbolt,
     nodeThunderboltBridge,
@@ -644,6 +647,7 @@ export function App() {
           />
         )}
         </HeaderAnchor>
+        <PlacementFailures failures={instanceFailures} details={instanceFailureDetails} showHistory={activeRoute === 'cluster'} />
         <ContentRow>
           {isMobile && ((activeRoute === 'chat' && allConversations.length > 0 && historyPanelOpen) || (hasInstances && panelOpen)) && (
             <PanelBackdrop

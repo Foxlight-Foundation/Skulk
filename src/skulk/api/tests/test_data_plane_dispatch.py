@@ -922,3 +922,31 @@ async def test_reorder_buffer_disabled_dedupes_loopback_duplicates() -> None:
         except anyio.WouldBlock:
             pass
     assert got == [0, 1, 2]  # each delivered once, duplicates dropped
+
+
+@pytest.mark.anyio
+async def test_retained_failure_details_leave_replicated_state_unchanged() -> None:
+    from skulk.shared.load_failure import LoadFailure
+    from skulk.shared.types.worker.instances import InstanceFailure, InstanceId
+
+    api = _build_api()
+    failure = InstanceFailure(
+        instance_id=InstanceId("failure"),
+        model_id=ModelId("org/exact"),
+        error_code="runner_crashed",
+        error_message=LoadFailure.PROJECTOR.message,
+        recorded_at=datetime.now(timezone.utc),
+    )
+    system = failure.model_copy(
+        update={"instance_id": InstanceId("system"), "system_role": "steward"}
+    )
+    api.state = api.state.model_copy(update={"instance_failures": (failure, system)})
+    payload = await api.get_cluster_state()
+    details = cast(dict[str, dict[str, str]], payload["instanceFailureDetails"])
+    assert set(details) == {"failure"}
+    assert details["failure"]["reason"] == "unsupported_projector"
+    assert set(details["failure"]) == {"reason", "instance_id", "state"}
+    assert "instanceFailureDetails" not in api.state.model_dump(
+        mode="json", by_alias=True
+    )
+    assert (await api.get_cluster_state())["instanceFailureDetails"] == details

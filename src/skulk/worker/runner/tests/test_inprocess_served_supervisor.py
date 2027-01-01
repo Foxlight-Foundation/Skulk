@@ -871,3 +871,45 @@ async def test_supervisor_shutdown_does_not_block_on_full_cancel_queue(
             supervisor.shutdown()
 
     assert teardown_called.is_set()
+
+
+async def test_llama_startup_diagnosis_survives_exit_without_raw_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real health wait and its exit-code follow-up report the same cause."""
+    from unittest.mock import Mock
+
+    import skulk.worker.runner.llama_server.runner as llama
+    from skulk.shared.load_failure import LoadFailure
+
+    monkeypatch.delenv("SKULK_INPROCESS_SERVED_RUNNERS", raising=False)
+    runner = object.__new__(llama.Runner)
+    runner.server_proc = Mock(returncode=1, poll=Mock(return_value=1))
+    runner.base_url = "http://127.0.0.1:1"
+    monkeypatch.setattr(
+        runner,
+        "_server_log_tail",
+        lambda: (
+            "mtmd_init_from_file: error: load_hparams: unknown projector type: muse-glimmer-1.5\n"
+            "failed to load /private/user/model.gguf"
+        ),
+    )
+    monkeypatch.setattr(runner, "main", runner._await_health)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(runner, "_teardown_server", lambda: None)
+    monkeypatch.setattr(llama, "Runner", Mock(return_value=runner))
+    event_sender, events = channel[Event]()
+    supervisor = RunnerSupervisor.create(
+        bound_instance=_bound_instance("llama_server-vulkan"),
+        event_sender=event_sender,
+    )
+    async with anyio.create_task_group() as group:
+        group.start_soon(supervisor.run)
+        with anyio.fail_after(6):
+            for _ in range(2):
+                update = await events.receive()
+                assert isinstance(update, RunnerStatusUpdated)
+                assert isinstance(update.runner_status, RunnerFailed)
+                assert (
+                    update.runner_status.error_message == LoadFailure.PROJECTOR.message
+                )
+        supervisor.shutdown()

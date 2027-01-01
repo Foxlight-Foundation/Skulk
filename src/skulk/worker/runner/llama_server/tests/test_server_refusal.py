@@ -75,3 +75,37 @@ def test_a_streamed_refusal_is_read_to_its_end_first() -> None:
 
 def test_a_success_raises_nothing() -> None:
     raise_for_server_status(httpx.Response(200, request=_REQUEST, json={"ok": True}))
+
+
+@pytest.mark.parametrize(
+    ("tail", "timed_out", "expected"),
+    [
+        (
+            "load_hparams: unknown projector type: muse-glimmer-1.5",
+            False,
+            "unsupported_projector",
+        ),
+        (
+            "error loading model: unknown model architecture: 'example'",
+            False,
+            "unsupported_architecture",
+        ),
+        ("CUDA error: out of memory", False, "insufficient_memory"),
+        ("vk::Device: ErrorOutOfDeviceMemory", False, "insufficient_memory"),
+        ("projector loaded, 32 GiB of memory available", False, "engine_start_failed"),
+        ("starting model on /private/machine", True, "engine_start_timeout"),
+    ],
+)
+def test_startup_classification_is_specific_and_bounded(
+    tail: str,
+    timed_out: bool,
+    expected: str,
+) -> None:
+    """Raw startup text is local even when the cause is unknown."""
+    from skulk.shared.load_failure import known_load_failure, llama_startup_failure
+
+    diagnosis = llama_startup_failure(tail, timed_out=timed_out)
+    assert diagnosis == expected
+    assert tail not in diagnosis.message
+    assert known_load_failure(diagnosis.message) is diagnosis
+    assert known_load_failure(diagnosis.message + tail) is None

@@ -204,6 +204,11 @@ See [Text inference](architecture/text-inference.md) for the path of a text requ
 
 ## State and events
 
+A worker records a failed model start against its placement. The master keeps
+the terminal failure after removing the instance, so a client can still learn
+what happened on its next status check. The managed Sovereign Library receives
+only a recognized reason code tied to the reviewed start.
+
 Skulk is event-sourced because distributed clusters need a clear notion of "what has the cluster agreed has happened." The mechanics:
 
 - **State** (`src/skulk/shared/types/state.py`) is a Pydantic model treated as immutable by convention: `apply()` returns a new `State` rather than mutating in place, even though the model is not declared `frozen=True`. It carries everything every node needs: topology, instances, runners, downloads, tracing flags, network stats, and so on.
@@ -1478,3 +1483,15 @@ See [Native capability calls](architecture/native-calls.md) for the native unifi
 ## Native music preparation during restart
 
 See [Music and source separation](architecture/music-and-separation.md) for native music preparation during restart.
+
+## Placement failure reporting
+
+The dashboard reads the bounded terminal history even when no instances remain.
+The API projects safe receipts into `instanceFailureDetails` on the cached
+state response. The Store and dashboard use the same opaque reference to
+avoid duplicate alerts. Replicated events keep their original shape.
+
+After a failed desktop start, a connected Library can request `diagnose` with
+the exact operation, target and instance reference. This optional read only
+returns a known category from the current authorized session. It cannot
+submit work or extend the review. Existing v1 replies remain unchanged.
