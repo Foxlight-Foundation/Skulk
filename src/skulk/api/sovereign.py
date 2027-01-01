@@ -21,8 +21,9 @@ from pydantic import BaseModel, Field
 
 from skulk.api.preservation_forwarding import HOP_HEADER
 from skulk.api.types.api import PlaceInstanceParams
+from skulk.shared.load_failure import known_load_failure
 from skulk.shared.models.model_cards import get_card
-from skulk.shared.types.worker.instances import InstanceId
+from skulk.shared.types.worker.instances import InstanceFailure, InstanceId
 from skulk.shared.types.worker.runners import (
     RunnerFailed,
     RunnerReady,
@@ -209,6 +210,20 @@ _DASHBOARD_STORE_WAIT = 10.0
 
 _OPERATION_SECONDS = 24 * 3600.0
 """How long a submitted start can still be observed."""
+
+
+def failed_placement(failure: InstanceFailure) -> Progress:
+    """Project a retained failure onto the same safe receipt for every UI."""
+    detail = (
+        known_load_failure(failure.error_message)
+        if failure.error_code == "runner_crashed"
+        else None
+    )
+    return Progress(
+        state="failed",
+        instance_id=digest(str(failure.instance_id).encode()),
+        reason=detail or failure.error_code,
+    )
 
 
 @final
@@ -642,7 +657,7 @@ class SovereignPlacement:
                 f"Sovereign could not start {model.card.model_id}: "
                 f"{error.detail if isinstance(error, HTTPException) else error}"
             )
-            return Progress(state="failed")
+            return Progress(state="failed", reason="placement_failed")
         self._operations = {
             k: v
             for k, v in self._operations.items()
@@ -662,14 +677,12 @@ class SovereignPlacement:
         instance_id, card_id, began = pending
         reference = digest(str(instance_id).encode())
         instance = self._api.state.instances.get(instance_id)
-        if instance is None and (
-            instance_id in self._seen
-            or any(
-                failure.instance_id == instance_id
-                for failure in self._api.state.instance_failures
-            )
-        ):
-            return Progress(state="failed", instance_id=reference)
+        if instance is None:
+            for failure in self._api.state.instance_failures:
+                if failure.instance_id == instance_id:
+                    return failed_placement(failure)
+            if instance_id in self._seen:
+                return Progress(state="failed", instance_id=reference)
         if instance is not None:
             self._seen.add(instance_id)
             assignments = instance.shard_assignments
@@ -683,8 +696,21 @@ class SovereignPlacement:
                 isinstance(status, (RunnerReady, RunnerRunning)) for status in statuses
             ):
                 return Progress(state="ready", instance_id=reference)
+            retrying = False
+            for status in statuses:
+                if isinstance(status, RunnerFailed):
+                    detail = known_load_failure(status.error_message)
+                    if detail and detail.incompatible:
+                        return Progress(
+                            state="failed", instance_id=reference, reason=detail
+                        )
+                    # A retryable load may still succeed. Older workers can
+                    # also report failures without a recognized diagnosis.
+                    retrying = True
+            if retrying:
+                return Progress(state="starting", instance_id=reference)
             if any(
-                isinstance(status, (RunnerFailed, RunnerShutdown, RunnerShuttingDown))
+                isinstance(status, (RunnerShutdown, RunnerShuttingDown))
                 for status in statuses
             ):
                 return Progress(state="failed", instance_id=reference)

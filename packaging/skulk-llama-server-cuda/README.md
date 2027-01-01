@@ -29,8 +29,8 @@ How this wheel fits into Skulk's install and provisioning flow is documented in 
 
 The bundled `llama-server` and `ggml-rpc-server` binaries derive from llama.cpp (MIT); its license text ships in the wheel under `skulk_llama_server_cuda/licenses/`.
 
-Each engine pin sets a minimum CUDA packaging revision. For b12977 it is
-revision 0, because its first packaging already declares NCCL and avoids
+Each engine pin sets a minimum CUDA packaging revision. For b13865 it is
+revision 0. Build it with the workflow that declares NCCL and disables
 build-host CPU instructions. If a published revision is later found defective,
 the floor is raised, and both the normal installer and the runtime
 auto-provisioner then reject anything below it and request the corrected

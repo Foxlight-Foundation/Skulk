@@ -163,3 +163,40 @@ async def test_a_healthy_runner_stopped_for_its_peer_is_not_a_failed_load(
 ) -> None:
     """Only the computer whose own load failed counts the failure."""
     assert await _failures_sent(monkeypatch, [(RunnerReady(), False)] * 5) == []
+
+
+async def test_unsupported_projector_ends_once_without_an_oom_guess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deterministic incompatibility is terminal even on the first attempt."""
+    from skulk.shared.load_failure import LoadFailure
+
+    incompatible = RunnerFailed(error_message=LoadFailure.PROJECTOR.message)
+    sent = await _failures_sent(monkeypatch, [(incompatible, False)] * 3)
+    assert len(sent) == 1
+    assert sent[0].error_code == "runner_crashed"
+    assert sent[0].error_message == LoadFailure.PROJECTOR.message
+
+
+async def test_retryable_startup_keeps_its_diagnosis_only_after_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Untrusted details are never mistaken for an exact worker diagnosis."""
+    from skulk.shared.load_failure import LoadFailure
+
+    failed = RunnerFailed(error_message=LoadFailure.MEMORY.message)
+    spoof = RunnerFailed(error_message=LoadFailure.PROJECTOR.message + " private")
+    assert not await _failures_sent(monkeypatch, [(spoof, False), (failed, False)])
+    sent = await _failures_sent(monkeypatch, [(failed, False)] * 3)
+    assert len(sent) == 1 and sent[0].error_message == LoadFailure.MEMORY.message
+
+
+async def test_fast_crash_loop_without_evidence_does_not_claim_memory_pressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A generic rapid exit has no reliable memory diagnosis."""
+    monkeypatch.setattr(f"{__name__}._SECONDS_PER_LOAD", 1.0)
+    sent = await _failures_sent(monkeypatch, [(_CRASHED, False)] * 3)
+    assert len(sent) == 1
+    assert "memory" not in sent[0].error_message
+    assert "engine log" in sent[0].error_message

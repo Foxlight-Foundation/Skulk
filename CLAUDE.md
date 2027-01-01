@@ -2565,6 +2565,12 @@ model downloaded there, never under the store root. An offered copy that fails m
 download. Reading a remote store's registry must not delay desktop replies. `api/sovereign.py` must not depend on the
 local preservation host: only the managed Library lives there.
 
+Keep llama-server startup logs on the runner. Only exact messages from
+`shared/load_failure.py` may carry a load diagnosis into failure history.
+A deterministic unsupported architecture or projector ends the placement once.
+The managed Library's place and status replies include an optional safe
+`reason` for a failed start. The local desktop v1 reply stays unchanged.
+
 Store staging is reachability-aware (#657): "model not in store" (the
 store answered) fetches via the store host, keeping the store the source
 of truth; a store that cannot be reached at the transport level
@@ -3068,8 +3074,9 @@ resource telemetry, without advertising inference backends.
 
 The engine manifest also sets `LLAMA_SERVER_CUDA_MIN_REVISION`; both installation
 and runtime selection enforce this packaging floor. Revisit it when advancing the
-engine pin. For b12977 the floor is revision 0: its first packaging already
-carries the NCCL and portable-CPU fixes that forced revision 1 of b10753.
+engine pin. For b13865 the floor is revision 0. Build it with the corrected
+workflow that declares NCCL and disables native CPU tuning, and qualify the
+published wheels before shipping the pin.
 
 The trusted steward extension facet reads the current intelligent-fabric mode and global
 `SKULK_FABRIC_CAPABILITIES_DISABLE` kill switch through `ExtensionContext.steward_actions_allowed`. Proposal
@@ -4429,3 +4436,15 @@ The native7 discovery candidate omits observed runtime generations outside the
 original caller's current exact grants before constructing a scoped directory.
 Other permitted destinations remain visible; guarded delivery still repeats
 caller, policy, parent and owner checks. An empty eligible directory is valid.
+
+## Placement failure reporting
+
+The dashboard reads the bounded terminal history even when no instances remain.
+The API projects safe receipts into `instanceFailureDetails` on the cached
+state response. The Store and dashboard use the same opaque reference to
+avoid duplicate alerts. Replicated events keep their original shape.
+
+After a failed desktop start, a connected Library can request `diagnose` with
+the exact operation, target and instance reference. This optional read only
+returns a known category from the current authorized session. It cannot
+submit work or extend the review. Existing v1 replies remain unchanged.

@@ -22,6 +22,7 @@ from loguru import logger
 from skulk.engines.load_results import LoadObservation, observe_load
 from skulk.routing.trace_data import TraceDataPacket
 from skulk.shared.backends import engine_of, package_engine_of
+from skulk.shared.load_failure import known_load_failure
 from skulk.shared.log_summaries import summarize_task_for_log
 from skulk.shared.models.model_cards import ModelId, card_serves_speech
 from skulk.shared.types.audio import RealtimeAudioInputFrame
@@ -1467,15 +1468,23 @@ class RunnerSupervisor:
                 self._clear_data_stream(task.command_id)
 
         try:
-            self._note_load_end(RunnerFailed(error_message=f"Terminated ({cause})"))
-            self.status = RunnerFailed(error_message=f"Terminated ({cause})")
+            # The event stream closes after a runner reports its load failure.
+            # Preserve that diagnosis across the ordinary exit-code notification.
+            failure = (
+                known_load_failure(self.status.error_message)
+                if rc == 1 and isinstance(self.status, RunnerFailed)
+                else None
+            )
+            status = RunnerFailed(
+                error_message=failure.message if failure else f"Terminated ({cause})"
+            )
+            self._note_load_end(status)
+            self.status = status
             with anyio.CancelScope(shield=True):
                 await self._event_sender.send(
                     RunnerStatusUpdated(
                         runner_id=self.bound_instance.bound_runner_id,
-                        runner_status=RunnerFailed(
-                            error_message=f"Terminated ({cause})"
-                        ),
+                        runner_status=status,
                     )
                 )
         except (ClosedResourceError, BrokenResourceError):

@@ -5,6 +5,7 @@ import {
   useGetLocalNodeIdQuery,
   useGetLocalNodeIdentityQuery,
   useGetRawStateQuery,
+  type RawStateResponse,
   type RawLocalNodeIdentityResponse,
   type RawNetworkInterfaceInfo,
   type RawNodeIdentity,
@@ -427,6 +428,8 @@ export interface ClusterState {
   downloads: RawDownloads;
   nodeDisk: NodeDiskInfo;
   instances: RawInstances;
+  instanceFailures?: RawStateResponse['instanceFailures'];
+  instanceFailureDetails?: RawStateResponse['instanceFailureDetails'];
   runners: RawRunners;
   nodeThunderbolt: Record<string, RawThunderboltInfo>;
   nodeThunderboltBridge: Record<string, RawThunderboltBridge>;
@@ -625,6 +628,8 @@ export function useClusterState(): ClusterState {
     downloads: (data?.downloads ?? {}) as RawDownloads,
     nodeDisk: (data?.nodeDisk ?? {}) as NodeDiskInfo,
     instances: (data?.instances ?? {}) as RawInstances,
+    instanceFailures: data ? data.instanceFailures ?? [] : undefined,
+    instanceFailureDetails: data?.instanceFailureDetails,
     runners: (data?.runners ?? {}) as RawRunners,
     nodeThunderbolt: data?.nodeThunderbolt ?? {},
     nodeThunderboltBridge: data?.nodeThunderboltBridge ?? {},

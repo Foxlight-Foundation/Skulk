@@ -198,6 +198,16 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `POST /store/sovereign/review` checks the managed Library receipt identified by `copy_id` and `manifest_id`. The node sends the receipt to the same Library host as Find. Returns the exact model, a short-lived `review_id`, `already_ready` and whether owner approval is required. No placement or download occurs. HTTP 409 indicates the Library, copy or a compatible worker is unavailable.
 - `POST /store/sovereign/status` takes the `review_id` of a start submitted on this connection. A direct operator can check for `starting`, `ready` or `failed` without repeating the start. HTTP 409 with `start_unconfirmed` means the host has no record of the operation yet.
 - `POST /store/sovereign/place` takes a recent `review_id` from the inventory or managed review. HTTP 503 with `library_host_unreachable` means the Library computer is unavailable. Check the original review’s status after reconnecting. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access and card identity. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. The worker may need enough local space for a full working copy. It stages the model outside Model Store and verifies the files against the approved card. If the selected Library copy becomes unavailable before transfer and no verified working copy exists, the start fails. Reconnect the Library and try again. This request never triggers a replacement download from Model Store or the Hub. If a host is still reporting its available resources at startup, Skulk waits up to 60 seconds for those readings before sending the placement command. It checks that access still holds while waiting and again before sending. The response does not wait for files: a start reports `starting` until its runner is ready, however long the transfer takes. A starting receipt still requires runner readiness.
+
+Both placement endpoints can return an optional `reason` with `state: "failed"`.
+For example, `unsupported_projector` means the serving computer needs a version
+of llama.cpp that understands the model's vision projector. Other load reasons
+are `unsupported_architecture`, `insufficient_memory`, `engine_start_timeout`
+and `engine_start_failed`. A final placement failure can also carry a cluster
+category such as `download_failed`, `node_unavailable`, `engine_install_failed`,
+`placement_failed`, `runner_crashed`, `runner_unresponsive`, `runner_wedged`
+or `model_trust_rejected`. Use a generic failure message for an absent or
+unrecognized code. Engine logs and file paths stay off this interface.
 - `GET /store/sovereign/host` says where the cluster’s Sovereign Library lives. `state` is `unconfigured`, `ready`, `unreachable` or `conflict`. `computers` lists every connected computer with an API, whether it can hold the Library and, if not, the reason: `unsupported_system`, `offline` or `update_required`. `other_libraries` names computers that hold an earlier Library; their files are kept. Any node answers. Reading changes nothing.
 - `GET /store/sovereign/host/drives?install_id=...` lists one connected computer’s internal, external and network drives by name with free space. `reason` explains a drive that cannot hold the Library: `read_only`, `no_permission`, `unsupported_format`, or `not_private` when the drive gives other accounts access to every folder on it, as Linux usually mounts exFAT and NTFS. Paths are never returned.
 - `POST /store/sovereign/host/review` takes `install_id` with a `drive_id` from that list, or a `path` picked in the folder window of the same computer. It returns the computer, drive, folder name, free space and a `review_id` that expires. It creates nothing.
@@ -5045,6 +5055,14 @@ curl -X POST http://localhost:52415/onboarding
 **GET** `/state`
 
 Returns the cluster state as Skulk currently sees it.
+
+When failure history exists, `instanceFailureDetails` maps user placement IDs
+to safe receipts. Each has `state` set to `failed`, an opaque `instance_id`
+matching the Library progress receipt and a `reason` as described for
+`POST /store/sovereign/status`. The map excludes system roles. Join it to
+`instanceFailures` using the original `instanceId`. Fall back to `errorCode`
+on older hosts. A new failure can occur between consecutive polls even if
+neither poll saw a live placement.
 
 `instanceFailures` is a newest-first, event-sourced history of the 64 most
 recent terminal placement failures. Each entry includes the vanished

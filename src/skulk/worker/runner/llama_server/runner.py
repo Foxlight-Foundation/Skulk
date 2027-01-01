@@ -50,6 +50,7 @@ from skulk.shared.constants import (
     CONTEXT_LENGTH_EXCEEDED_PREFIX,
     MAX_OUTPUT_TOKENS,
 )
+from skulk.shared.load_failure import llama_startup_failure
 from skulk.shared.models.capabilities import resolve_model_capability_profile
 from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_DRAFT_DEPTH,
@@ -1586,10 +1587,13 @@ class Runner(ServedConcurrentDispatch):
         with httpx.Client(timeout=5.0) as client:
             while time.time() < deadline:
                 if self.server_proc.poll() is not None:
+                    tail = self._server_log_tail()
+                    logger.error(
+                        f"llama-server exited during startup (code "
+                        f"{self.server_proc.returncode}). Log tail:\n{tail}"
+                    )
                     raise RuntimeError(
-                        "llama-server exited during startup (code "
-                        f"{self.server_proc.returncode}); log tail:\n"
-                        f"{self._server_log_tail()}"
+                        llama_startup_failure(tail, timed_out=False).message
                     )
                 try:
                     resp = client.get(f"{self.base_url}/health")
@@ -1601,10 +1605,12 @@ class Runner(ServedConcurrentDispatch):
                 except Exception:  # noqa: BLE001 - not up yet; keep polling
                     pass
                 time.sleep(2)
-        raise RuntimeError(
-            f"llama-server did not become healthy within {_HEALTH_DEADLINE_S:.0f}s; "
-            f"log tail:\n{self._server_log_tail()}"
+        tail = self._server_log_tail()
+        logger.error(
+            f"llama-server did not become healthy within {_HEALTH_DEADLINE_S:.0f}s. "
+            f"Log tail:\n{tail}"
         )
+        raise RuntimeError(llama_startup_failure(tail, timed_out=True).message)
 
     def _server_log_tail(self, lines: int = 30) -> str:
         if self.server_log_path is None or not self.server_log_path.exists():

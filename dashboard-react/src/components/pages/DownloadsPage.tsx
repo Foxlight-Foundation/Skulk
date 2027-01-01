@@ -12,6 +12,7 @@ import { extractErrorDetail, ModelSearchModal, readAcceptedDownload } from './Mo
 import { FiTrash2, FiSearch } from 'react-icons/fi';
 import { Button } from '../common/Button';
 import { addToast } from '../../hooks/useToast';
+import { reportPlacementFailure } from '../../utils/placementFailure';
 import { engineInstallFromPlacement, engineInstallNotice } from '../../utils/engineInstall';
 import { PlacementManager } from '../cluster/PlacementManager';
 import { formatBytes } from '../../utils/format';
@@ -868,6 +869,7 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       // A lost acknowledgement is not a refusal. Check the original review
       // instead of issuing another placement, even if the first reply is lost.
       let state = 'starting';
+      let failure: { reason?: string; instance_id?: string } = {};
       try {
         const response = await post('/store/sovereign/place', {
           ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
@@ -884,7 +886,10 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
           return;
         }
         if (!response.ok && response.status < 500 && detail !== 'start_unconfirmed') state = 'failed';
-        else if (response.ok && ['ready', 'failed'].includes(result?.state)) state = result.state;
+        else if (response.ok && ['ready', 'failed'].includes(result?.state)) {
+          state = result.state;
+          failure = result;
+        }
       } catch {
         if (signal.aborted) return;
       }
@@ -898,10 +903,12 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
         try {
           const status = await post('/store/sovereign/status', selection);
           if (!status.ok) throw new Error();
-          const next = (await status.json()).state;
+          const result = await status.json();
+          const next = result.state;
           if (signal.aborted) return;
           if (!['ready', 'failed', 'starting'].includes(next)) throw new Error();
           state = next;
+          failure = result;
           missedChecks = 0;
         } catch {
           // Losing contact does not cancel an accepted start. Retry only the
@@ -917,7 +924,10 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
           if (missedChecks === 1) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
         }
       }
-      if (state !== 'ready') throw new Error();
+      if (state !== 'ready') {
+        reportPlacementFailure(t, entry.model_id, failure.reason, failure.instance_id);
+        return;
+      }
       addToast({ type: 'success', message: t('downloads.sovereign.ready', '{model} is ready', { model: entry.model_id }) });
     } catch {
       if (!signal.aborted) addToast({ type: 'error', message: t('downloads.sovereign.failed', 'Skulk couldn’t start this copy. Try again from the Model Store.') });

@@ -93,6 +93,7 @@ from skulk.shared.constants import (
     SKULK_VIDEO_INPUT_DIR,
     SKULK_VIDEO_OUTPUT_DIR,
 )
+from skulk.shared.load_failure import known_load_failure
 from skulk.shared.log_summaries import summarize_task_for_log
 from skulk.shared.models.engine_memory_settings import (
     backend_engine_memory_settings,
@@ -5556,6 +5557,12 @@ class Worker:
                     if removed_load_ended:
                         self._tg.start_soon(self._report_engine_package_loads)
                     shard_for_eviction = runner.shard_metadata
+                    diagnosis = (
+                        known_load_failure(runner.status.error_message)
+                        if isinstance(runner.status, RunnerFailed)
+                        and not runner.reached_ready
+                        else None
+                    )
                     # Only evict staged files if the instance has been deleted.
                     # If the instance still exists (e.g., runner crashed but will
                     # be retried), keep the files so the next runner can find them.
@@ -5615,25 +5622,45 @@ class Worker:
                                 "the only way to reclaim it.",
                                 error_code="runner_wedged",
                             )
+                        elif diagnosis and diagnosis.incompatible:
+                            if (
+                                task.instance_id
+                                not in self._terminal_load_failures_handled
+                            ):
+                                self._terminal_load_failures_handled.add(
+                                    task.instance_id
+                                )
+                                await self._give_up_on_instance(
+                                    task.instance_id,
+                                    diagnosis.message,
+                                    error_code="runner_crashed",
+                                )
                         elif self._crash_breaker.record(task.instance_id):
                             # Runner keeps crashing (e.g. OOM on load). Give up
                             # rather than relaunching into another leak-on-abort.
                             await self._give_up_on_instance(
                                 task.instance_id,
-                                f"runner for "
-                                f"{shard_for_eviction.model_card.model_id} crashed "
-                                f"{_RUNNER_CRASH_THRESHOLD}x within "
-                                f"{_RUNNER_CRASH_WINDOW_SECONDS:.0f}s "
-                                "(likely insufficient memory)",
+                                diagnosis.message
+                                if diagnosis
+                                else (
+                                    f"runner for {shard_for_eviction.model_card.model_id} crashed "
+                                    f"{_RUNNER_CRASH_THRESHOLD}x within "
+                                    f"{_RUNNER_CRASH_WINDOW_SECONDS:.0f}s. "
+                                    "Check the engine log on the serving computer."
+                                ),
                                 error_code="runner_crashed",
                             )
                         elif load_failures_exhausted:
                             await self._give_up_on_instance(
                                 task.instance_id,
-                                f"{shard_for_eviction.model_card.model_id} failed "
-                                f"to load {_LOAD_FAILURE_THRESHOLD} times in a "
-                                "row on this computer; not retrying. Its engine "
-                                "log on this computer has the cause.",
+                                diagnosis.message
+                                if diagnosis
+                                else (
+                                    f"{shard_for_eviction.model_card.model_id} failed "
+                                    f"to load {_LOAD_FAILURE_THRESHOLD} times in a "
+                                    "row on this computer; not retrying. Its engine "
+                                    "log on this computer has the cause."
+                                ),
                                 error_code="runner_crashed",
                             )
                         else:

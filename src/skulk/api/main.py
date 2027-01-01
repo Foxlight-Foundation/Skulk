@@ -249,6 +249,7 @@ from skulk.api.sovereign import (
     LibraryStatus,
     SovereignPlacement,
     direct_library_request,
+    failed_placement,
     library_control,
 )
 from skulk.api.steward import (
@@ -4137,7 +4138,7 @@ class API:
             "/state",
             tags=["State & Tracing"],
             summary="Get cluster state",
-            description="Return the current cluster state as seen by this API node, including topology, instances, node capabilities, and live telemetry. Node resources expose effective engine/cache settings under engineMemorySettings; shard metadata carries the captured memorySettings used for admission.",
+            description="Return the current cluster state as seen by this API node, including topology, instances, node capabilities, and live telemetry. instanceFailureDetails maps recent user placement IDs to safe failure reasons and opaque receipt references. Node resources expose effective engine/cache settings under engineMemorySettings; shard metadata carries the captured memorySettings used for admission.",
         )(self.get_cluster_state)
         self.app.get(
             "/events",
@@ -7595,6 +7596,14 @@ class API:
             base_payload = self._cached_state_dump_dict
         else:
             base_payload = self.state.model_dump(mode="json", by_alias=True)
+            # An API-only projection keeps strict replicated snapshots compatible.
+            # The receipt ID also lets the dashboard deduplicate a Store reply.
+            if self.state.instance_failures:
+                base_payload["instanceFailureDetails"] = {
+                    str(failure.instance_id): failed_placement(failure).model_dump(mode="json")
+                    for failure in self.state.instance_failures
+                    if failure.system_role is None
+                }
             self._cached_state_dump_ref = self.state
             self._cached_state_dump_dict = base_payload
         payload: dict[str, object] = dict(base_payload)

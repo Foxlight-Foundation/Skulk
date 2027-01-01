@@ -32,6 +32,7 @@ from skulk.api.main import API
 from skulk.api.sovereign import SovereignPlacement
 from skulk.api.types import LibraryExportRequest
 from skulk.download.shard_downloader import ShardDownloader
+from skulk.shared.load_failure import LoadFailure
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.profiling import NetworkInterfaceInfo, NodeNetworkInfo
@@ -696,7 +697,16 @@ async def test_a_long_start_stays_observable_and_an_ended_one_can_restart(
     assert (await send("1", "observe", target=target))["state"] == "starting"
     assert (await inspect("2"))["state"] == "starting"
 
-    live = Progress(state="failed", instance_id="4" * 64)
+    async def diagnose(op: str, instance: str) -> dict[str, object]:
+        return await send(op, "diagnose", target=target, instance_id=instance * 64)
+
+    assert (await diagnose("1", "4"))["state"] == "unavailable"
+    live = Progress(state="failed", instance_id="4" * 64, reason=LoadFailure.PROJECTOR)
+    failed = await send("1", "observe", target=target)
+    assert failed["state"] == "failed" and "reason" not in failed
+    assert (await diagnose("1", "4"))["reason"] == "unsupported_projector"
+    assert (await diagnose("1", "5"))["state"] == "unavailable"
+    assert (await diagnose("7", "4"))["state"] == "unavailable"
     assert (await inspect("3"))["state"] == "approval_required"
     live = Progress(state="starting", instance_id="5" * 64)
     assert (await send("3", "approve", target=target))["state"] == "starting"

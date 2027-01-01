@@ -557,7 +557,7 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
         if (owner) throw new TypeError('offline');
         return new Response(null, { status: 503 });
       }
-      return jsonResponse({ state: observations.length === 1 ? 'starting' : owner ? 'ready' : 'failed' });
+      return jsonResponse({ state: observations.length === 1 ? 'starting' : owner ? 'ready' : 'failed', reason: 'unsupported_projector' });
     }
     if (path === '/models') return jsonResponse({ data: [] });
     if (path === '/store/downloads') return jsonResponse({ downloads: [] });
@@ -607,6 +607,9 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
   expect(observations).toEqual([{ review_id }, { review_id }, { review_id }]);
   expect(starts).toHaveLength(1);
   expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: owner ? 'success' : 'error' }));
+  if (!owner) expect(addToast).toHaveBeenCalledWith(expect.objectContaining({
+    persistent: true, message: expect.stringContaining('vision projector'),
+  }));
   if (owner) expect(container?.textContent).not.toContain('org/local');
   else expect(container?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]')?.disabled).toBe(false);
 });

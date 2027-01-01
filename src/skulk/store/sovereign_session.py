@@ -13,6 +13,8 @@ from foxlight_model_preservation.models import Digest, PreservationError, Record
 from foxlight_model_preservation.signing import encode_record, strict_json
 from pydantic import Field, TypeAdapter
 
+from skulk.shared.load_failure import LoadFailure
+from skulk.shared.types.worker.instances import InstanceFailureCode
 from skulk.store.sovereign_library import LibraryCopy, LibraryModel, inspect_copy
 
 
@@ -57,11 +59,20 @@ class _Greeting(Record):
     cluster_id: Digest | None = None
 
 
+def _absent(value: object) -> bool:
+    return value is None
+
+
 class Progress(Record):
     """A placement receipt. Only the live runner may substantiate ready."""
 
     state: Literal["starting", "ready", "failed"]
     instance_id: Digest | None = None
+    reason: LoadFailure | InstanceFailureCode | None = Field(
+        default=None,
+        exclude_if=_absent,
+        description="Safe category for a failed placement. Never includes the engine log.",
+    )
 
 
 class _Reply(Record):
@@ -74,8 +85,24 @@ class _Reply(Record):
     instance_id: Digest | None = None
 
 
-_REQUEST: TypeAdapter[_Hello | _Inspect | _Follow] = TypeAdapter(
-    Annotated[_Hello | _Inspect | _Follow, Field(discriminator="action")]
+class _Diagnose(Record):
+    """Optional read of the cached failure after a strict v1 reply."""
+
+    version: Literal["sovereign.skulk.v1"]
+    action: Literal["diagnose"]
+    operation_id: Digest
+    target: _Target
+    instance_id: Digest | None
+
+
+class _Diagnosis(_Diagnose):
+    """Echo the exact failed request with only a safe machine-readable cause."""
+
+    reason: LoadFailure | InstanceFailureCode
+
+
+_REQUEST: TypeAdapter[_Hello | _Inspect | _Follow | _Diagnose] = TypeAdapter(
+    Annotated[_Hello | _Inspect | _Follow | _Diagnose, Field(discriminator="action")]
 )
 
 
@@ -163,6 +190,29 @@ class LibrarySession:
                 for key, value in self._reviews.items()
                 if value.expires > time.monotonic()
             }
+            if isinstance(request, _Diagnose):
+                # A diagnostic read must never refresh, approve or retry a start.
+                cached = self._reviews.get(op)
+                if (
+                    cached is None
+                    or cached.target != request.target
+                    or cached.submitted is None
+                    or cached.progress is None
+                    or cached.progress.state != "failed"
+                    or cached.progress.instance_id != request.instance_id
+                    or cached.progress.reason is None
+                ):
+                    return unavailable
+                return encode_record(
+                    _Diagnosis(
+                        version=VERSION,
+                        action="diagnose",
+                        operation_id=op,
+                        target=request.target,
+                        instance_id=request.instance_id,
+                        reason=cached.progress.reason,
+                    )
+                )
             try:
                 if isinstance(request, _Inspect):
                     review = await self._inspect(request)

@@ -140,6 +140,14 @@ export interface RawCapabilityNodeSummary {
 }
 
 export interface RawStateResponse {
+  instanceFailures?: Array<{
+    instanceId: string;
+    modelId: string;
+    recordedAt: string;
+    systemRole?: string | null;
+    errorCode: string;
+  }>;
+  instanceFailureDetails?: Record<string, { instance_id?: string; reason?: string }>;
   topology?: RawTopology;
   instances?: Record<string, unknown>;
   runners?: Record<string, unknown>;
