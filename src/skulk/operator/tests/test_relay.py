@@ -1787,3 +1787,23 @@ async def test_connector_reports_relay_liveness(
         loopback.close()
         await loopback.wait_closed()
         await runner.cleanup()
+
+
+def test_the_relay_listener_context_prefers_hybrid_key_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The context the gateway validates before it listens carries the preference."""
+    seen: list[ssl.SSLContext] = []
+
+    def record(context: ssl.SSLContext, **_: object) -> str:
+        seen.append(context)
+        return "library_default"
+
+    monkeypatch.setattr(relay_module, "prefer_hybrid_key_exchange", record)
+    service, _ = _service(tmp_path)
+    configuration = service.configure_relay(_provisioning(), operator_api_port=52416)
+
+    context = configuration.server_ssl_context()
+
+    assert seen == [context]
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3

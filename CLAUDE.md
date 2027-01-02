@@ -1814,7 +1814,10 @@ capability store (including engine trust) readers check on every refresh, for
 Foxlight's feeds only (another URL has no embedded post-quantum root), through
 `security/pq_tuf.py`. The store's catalog is checked under the retained store
 policy's publisher role; runtime releases and engine documents are not wired yet. Old Skulk never fetches these files, so publishers can add
-them without breaking released readers. Never put ML-DSA keys inside a TUF root
+them without breaking released readers. The phone link's inner TLS listeners prefer X25519MLKEM768 with classical
+fallback through `security/pq_tls.py` (an explicit group list where Python has
+`SSLContext.set_groups`, OpenSSL 3.5+ defaults on Python 3.13, a one-time
+warning otherwise). Never put ML-DSA keys inside a TUF root
 while released readers would reject them; work lands on
 `initiative/pq-hardening`.
 

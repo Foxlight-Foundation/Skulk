@@ -6,6 +6,7 @@ from ssl import SSLContext, TLSVersion
 from hypercorn.config import Config
 
 from skulk.api.realtime import REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES
+from skulk.security.pq_tls import prefer_hybrid_key_exchange
 from skulk.shared.logging import InterceptLogger
 
 
@@ -36,13 +37,17 @@ class _Tls13Config(Config):
 
     Hypercorn builds its own context from ``certfile``/``keyfile`` with a
     TLS 1.2 floor, so the floor is raised on that context itself rather than
-    on a separately built one.
+    on a separately built one. The same context prefers the hybrid
+    post-quantum group X25519MLKEM768 and keeps classical fallback
+    (`skulk.security.pq_tls`).
     """
 
     def create_ssl_context(self) -> SSLContext | None:
+        """Return Hypercorn's context with a TLS 1.3 floor and hybrid preference."""
         context = super().create_ssl_context()
         if context is not None:
             context.minimum_version = TLSVersion.TLSv1_3
+            prefer_hybrid_key_exchange(context)
         return context
 
 
@@ -58,7 +63,8 @@ def create_operator_relay_server_config(
 
     Returns:
         Hypercorn configuration bound to loopback that accepts TLS 1.3 only,
-        with the direct API's logging and realtime transport bounds.
+        prefers hybrid post-quantum key exchange with classical fallback, and
+        keeps the direct API's logging and realtime transport bounds.
     """
     configuration = _Tls13Config()
     configuration.bind = [f"127.0.0.1:{port}"]

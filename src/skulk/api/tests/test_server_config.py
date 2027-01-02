@@ -1,6 +1,14 @@
-"""The relay-only API listener accepts TLS 1.3 and nothing older."""
+"""The relay-only API listener: TLS 1.3 only, hybrid key exchange preferred.
 
+The hybrid handshakes need an OpenSSL 3.5 or newer command-line tool as the
+peer (Python 3.13 cannot choose client groups) and skip without one.
+"""
+
+import shutil
+import socket
 import ssl
+import subprocess
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +19,11 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from skulk.api.server_config import create_operator_relay_server_config
+from skulk.security.pq_tls import (
+    HYBRID_GROUP,
+    HYBRID_OPENSSL,
+    offers_hybrid_by_default,
+)
 
 _SERVER_NAME = "gateway.skulk.invalid"
 
@@ -105,3 +118,119 @@ def test_relay_listener_refuses_a_tls12_client(tmp_path: Path) -> None:
     client.maximum_version = ssl.TLSVersion.TLSv1_2
     with pytest.raises(ssl.SSLError):
         _handshake(server, client)
+
+
+@pytest.mark.parametrize("group", ["X25519", "prime256v1"])
+def test_relay_listener_accepts_a_classical_only_peer(
+    tmp_path: Path, group: str
+) -> None:
+    """A phone that offers no hybrid group still connects: preference never excludes."""
+    server = _relay_context(tmp_path)
+    client = _client_context(tmp_path)
+    # Python 3.13 can only restrict a context to exactly one group, which is
+    # what a classical-only peer offers.
+    client.set_ecdh_curve(group)
+    assert _handshake(server, client) == "TLSv1.3"
+
+
+def _hybrid_openssl() -> str | None:
+    """An OpenSSL 3.5 or newer command-line tool, which can offer X25519MLKEM768."""
+    candidates = [
+        shutil.which("openssl"),
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+    ]
+    for candidate in candidates:
+        if candidate is None or not Path(candidate).is_file():
+            continue
+        try:
+            version = subprocess.run(
+                [candidate, "version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            ).stdout.split()
+        except OSError:
+            continue
+        if len(version) < 2 or version[0] != "OpenSSL":
+            continue
+        numbers = tuple(int(part) for part in version[1].split(".")[:2] if part.isdigit())
+        if numbers >= HYBRID_OPENSSL:
+            return candidate
+    return None
+
+
+def _negotiated_group(
+    tool: str, server_context: ssl.SSLContext, groups: str | None
+) -> str:
+    """Connect ``openssl s_client`` to a listener and return its connection report."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+
+    def serve() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(10)
+            try:
+                with server_context.wrap_socket(connection, server_side=True) as tls:
+                    tls.recv(1)
+            except (OSError, ssl.SSLError):
+                pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    command = [
+        tool,
+        "s_client",
+        "-connect",
+        f"127.0.0.1:{port}",
+        "-servername",
+        _SERVER_NAME,
+        "-tls1_3",
+    ]
+    if groups is not None:
+        command += ["-groups", groups]
+    try:
+        report = subprocess.run(
+            command,
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    finally:
+        thread.join(timeout=10)
+        listener.close()
+    return report.stdout + report.stderr
+
+
+def _require_hybrid(tool: str | None) -> str:
+    if tool is None:
+        pytest.skip("no OpenSSL 3.5 or newer command-line tool on this machine")
+    if not offers_hybrid_by_default() and not hasattr(ssl.SSLContext, "set_groups"):
+        pytest.skip(f"this interpreter's TLS library ({ssl.OPENSSL_VERSION}) has no ML-KEM")
+    return tool
+
+
+def test_relay_listener_negotiates_hybrid_with_a_hybrid_peer(tmp_path: Path) -> None:
+    """A peer offering its default groups (hybrid first) gets X25519MLKEM768."""
+    tool = _require_hybrid(_hybrid_openssl())
+    report = _negotiated_group(tool, _relay_context(tmp_path), None)
+    assert HYBRID_GROUP in report, report
+
+
+def test_relay_listener_accepts_a_hybrid_only_peer(tmp_path: Path) -> None:
+    tool = _require_hybrid(_hybrid_openssl())
+    report = _negotiated_group(tool, _relay_context(tmp_path), HYBRID_GROUP)
+    assert HYBRID_GROUP in report, report
+    assert "TLSv1.3" in report, report
+
+
+def test_relay_listener_falls_back_for_a_classical_peer_tool(tmp_path: Path) -> None:
+    tool = _require_hybrid(_hybrid_openssl())
+    report = _negotiated_group(tool, _relay_context(tmp_path), "X25519")
+    assert "TLSv1.3" in report, report
+    assert HYBRID_GROUP not in report, report
+
