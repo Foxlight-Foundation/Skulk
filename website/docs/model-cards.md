@@ -209,6 +209,7 @@ remain separate truths.
   - explicitly adding an external model authorizes its pinned card, and an omitted Hugging Face revision is resolved to one immutable commit before the card is created; an installed card without a registry identity, recorded from a card an earlier Skulk release shipped, stays authorized by that release
   - legacy executable custom cards that predate immutable revision pinning fail closed and must be re-added through the operator flow; an absent revision can never silently authorize mutable `main`
   - ordinary catalog reads and placement requests never fetch or persist an unknown Hub card; callers must use an authenticated add flow first, and exact-placement payloads must match that effective catalog card completely
+  - a card with an `artifact_bundle` that lists no Python file runs no repository code, whatever this field says, so an engine cannot fetch any online at launch; the one exception is an image processor from a separate `processor_repo`, which the card names and pins itself and which may bring its own code
   - this field controls the loader's repository-code behavior, not a second operator approval ceremony; artifact identity and immutable revision checks still fail closed
 - `uses_cfg`
   - whether the model uses classifier-free guidance (relevant to some image/diffusion models)

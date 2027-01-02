@@ -7,7 +7,13 @@ import pytest
 
 import skulk.download.download_utils as download_utils_module
 from skulk.download.download_utils import download_shard
-from skulk.shared.models.model_cards import ModelCard, ModelTask, VisionCardConfig
+from skulk.shared.models.model_cards import (
+    ArtifactBundleConfig,
+    ArtifactBundleFile,
+    ModelCard,
+    ModelTask,
+    VisionCardConfig,
+)
 from skulk.shared.models.remote_code_approval import (
     approved_remote_code_identities,
     loopback_mutation_allowed,
@@ -37,6 +43,36 @@ def _registry_card() -> ModelCard:
         registry_snapshot_id="snapshot_1_test",
         registry_provenance="agent",
     )
+
+
+@pytest.mark.parametrize(
+    ("marked", "files", "expected"),
+    [
+        (True, None, True),
+        (True, ("config.json", "modeling_example.py"), True),
+        (True, ("config.json", "model.safetensors"), False),
+        (False, ("config.json", "modeling_example.py"), False),
+        (False, None, False),
+    ],
+)
+def test_only_listed_repository_code_may_run(
+    marked: bool, files: tuple[str, ...] | None, expected: bool
+) -> None:
+    """The mark alone cannot send an engine online for code nobody listed."""
+    bundle = (
+        None
+        if files is None
+        else ArtifactBundleConfig(
+            bundle_id=f"bundle_{'a' * 52}",
+            files=tuple(ArtifactBundleFile(path=path, size_bytes=1) for path in files),
+            download_size=len(files),
+        )
+    )
+    card = _registry_card().model_copy(
+        update={"trust_remote_code": marked, "artifact_bundle": bundle}
+    )
+
+    assert card.runs_repository_code is expected
 
 
 def test_cluster_config_exposes_approved_exact_identities() -> None:

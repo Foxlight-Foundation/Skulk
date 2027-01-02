@@ -601,3 +601,64 @@ def test_own_processor_repository_reads_the_local_copy(
     assert grid is not None
     assert grid.tolist() == [[1, 4, 4]]
     assert counts == [4]
+
+
+@pytest.mark.parametrize(
+    ("processor_repo", "listed", "allowed"),
+    [
+        ("org/model", False, False),
+        ("org/model", True, True),
+        # The card itself names and pins a separate processor repository.
+        ("org/processor", False, True),
+    ],
+)
+def test_image_processor_code_follows_the_listed_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    processor_repo: str,
+    listed: bool,
+    allowed: bool,
+) -> None:
+    """Both processor fallbacks refuse repository code the card does not list."""
+    (tmp_path / "config.json").write_text('{"model_type":"external"}')
+    seen: list[object] = []
+
+    def staged(*_args: object, **_kwargs: object) -> Path:
+        return tmp_path
+
+    def missing(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    class FamilyProcessor:
+        @classmethod
+        def from_pretrained(cls, _repo: str, **kwargs: object) -> object:
+            seen.append(kwargs["trust_remote_code"])
+            raise ValueError("no native processor")
+
+    def auto(_repo: str, **kwargs: object) -> _FakeImageProcessor:
+        seen.append(kwargs["trust_remote_code"])
+        return _FakeImageProcessor()
+
+    def modules(_model_type: str) -> list[object]:
+        return [SimpleNamespace(FamilyProcessor=FamilyProcessor)]
+
+    monkeypatch.setattr(vision_module, "build_model_path", staged)
+    monkeypatch.setattr(vision_module, "load_image_processor", missing)
+    monkeypatch.setattr(vision_module, "_mlx_vlm_processor_modules", modules)
+    monkeypatch.setattr(
+        vision_module, "AutoImageProcessor", SimpleNamespace(from_pretrained=auto)
+    )
+    revision = "a" * 40
+    VisionEncoder(
+        VisionCardConfig(
+            model_type="external",
+            weights_repo="org/model",
+            processor_repo=processor_repo,
+            processor_revision=revision,
+        ),
+        ModelId("org/model"),
+        revision,
+        repository_code=listed,
+    ).ensure_processor_loaded()
+
+    assert seen == [allowed, allowed]

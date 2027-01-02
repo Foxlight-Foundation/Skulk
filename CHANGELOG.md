@@ -7,6 +7,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model runs its own code only when that code is among its listed files. Before,
+  a model added from Hugging Face could make Skulk fetch code from another
+  repository while starting. Models that only mention code, such as DeepSeek
+  V2 Lite, now load instead of stopping on a missing file.
 - Models on a Mac stop at every end marker their publisher lists. Skulk read only
   one and knew the rest by model name, so some replies ended in a stray marker
   such as `<turn|>`, and GLM-4.7 was given the markers of a different model.
