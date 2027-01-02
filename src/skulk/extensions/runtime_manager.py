@@ -1042,7 +1042,11 @@ class RuntimeManager:
                     ServeBinding(serve_host=self.serve_host).model_dump_json().encode(),
                 )
             if identifier not in self.downloads:
-                self.downloads[identifier] = RuntimeDownloads(root)
+                # Store-following releases are checked under the store's
+                # post-quantum policy, which this client retains.
+                self.downloads[identifier] = RuntimeDownloads(
+                    root, publisher=self.catalog.store
+                )
             # A source and trust change a crash interrupted lands before the
             # owner can start and verify its generation under the old trust;
             # an unreadable one keeps the installation from starting at all.

@@ -19,6 +19,13 @@ A node keeps the last index it verified. That copy is also the revision
 floor: an older index, or a different document at the same revision, is
 refused and the kept copy stays in force. Reading what a node offers uses
 only the kept copy, so it needs no network and adds no start-up wait.
+
+A fetched index is also checked against its post-quantum companion
+(``index-v1.json.mldsa``) under the capability store's policy, through the
+engine trust client (`skulk.security.pq_publisher`). While that policy is
+optional a missing or invalid companion is only reported; once the store
+requires post-quantum signatures, a fetched index without a valid one is
+refused like a bad classical signature and the kept copy stays in force.
 """
 
 import contextlib
@@ -64,6 +71,16 @@ from skulk.provisioning.engine_packages import (
     VersionRange,
     engine_host_refusal,
 )
+from skulk.security.pq_companion import (
+    COMPANION_SUFFIX,
+    MAX_COMPANION_BYTES,
+    PqCompanionError,
+)
+from skulk.security.pq_publisher import (
+    PublisherDocumentChecker,
+    check_publisher_companion,
+    publisher_document_name,
+)
 from skulk.shared.backends import package_engine_of
 from skulk.shared.constants import SKULK_DATA_HOME
 
@@ -95,6 +112,8 @@ MAX_ENGINE_INDEX_ENTRIES: Final = 256
 """Most package builds one index may list."""
 
 _FETCH_SECONDS: Final = 8.0
+ENGINE_COMPANION_SECONDS: Final = 10.0
+"""Overall deadline for reading one post-quantum companion from the engine store."""
 _LOCK_SECONDS: Final = 20.0
 _RETAINED_NAME: Final = "last-known-good-index.json"
 
@@ -129,6 +148,50 @@ class EngineIndexRefusedError(Exception):
 
 def _refuse(code: EngineIndexRefusal, message: str) -> EngineIndexRefusedError:
     return EngineIndexRefusedError(code, message)
+
+
+def fetch_engine_companion(
+    address: str,
+    transport: httpx.BaseTransport | None,
+    *,
+    deadline_seconds: float = ENGINE_COMPANION_SECONDS,
+) -> bytes | None:
+    """Read a document's ``.mldsa`` companion, or None if absent or unreadable.
+
+    Absence decides nothing here: the store's post-quantum policy does. The
+    read stops at the companion size bound and at an overall deadline, so a
+    slow or trickling server cannot hold an installation; a companion that
+    misses either counts as missing.
+
+    Args:
+        address: The signed document's own address; ``.mldsa`` is appended.
+        transport: Network transport, injectable for tests.
+        deadline_seconds: Overall time allowed for the read.
+    """
+    deadline = time.monotonic() + deadline_seconds
+    received = bytearray()
+    try:
+        with (
+            httpx.Client(
+                transport=transport,
+                timeout=min(_FETCH_SECONDS, max(deadline_seconds, 0.001)),
+                # The address is fixed in host code; a redirect would let the
+                # serving host choose another one.
+                follow_redirects=False,
+            ) as client,
+            client.stream("GET", address + COMPANION_SUFFIX) as response,
+        ):
+            if response.status_code != 200:
+                return None
+            if response.headers.get("content-encoding", "identity") != "identity":
+                return None
+            for block in response.iter_bytes(65536):
+                received.extend(block)
+                if len(received) > MAX_COMPANION_BYTES or time.monotonic() > deadline:
+                    return None
+    except (httpx.HTTPError, OSError):
+        return None
+    return bytes(received)
 
 
 def _relative_directory(value: str) -> str:
@@ -460,20 +523,29 @@ class EngineIndexClient:
         self._timeout_seconds: Final = timeout_seconds
 
     def load(
-        self, trust: RuntimeTrust, *, offline: bool, now: int | None = None
+        self,
+        trust: RuntimeTrust,
+        *,
+        offline: bool,
+        now: int | None = None,
+        publisher: PublisherDocumentChecker | None = None,
     ) -> VerifiedEngineIndex:
         """The newest verified index still in force.
 
         Online, the store is asked first and a newer verified index replaces
         the kept one. Whatever the fetch refused (no network, a bad
-        signature, an expired or older index, a different document at the
-        kept revision), nothing it fetched is used and the kept copy decides.
+        signature, a post-quantum companion a required store policy refuses,
+        an expired or older index, a different document at the kept
+        revision), nothing it fetched is used and the kept copy decides.
         Offline, only the kept copy is read.
 
         Args:
             trust: The engine trust in force.
             offline: Never reach the network.
             now: Unix time for expiry checks; the current time by default.
+            publisher: Checks a fetched index's post-quantum companion under
+                the store's policy; the engine trust client that produced
+                ``trust``. None skips the check.
 
         Returns:
             A verified index whose expiry is still ahead.
@@ -498,7 +570,7 @@ class EngineIndexClient:
                     with contextlib.suppress(
                         EngineIndexRefusedError, httpx.HTTPError, OSError, ValueError
                     ):
-                        return self._refresh(trust, current)
+                        return self._refresh(trust, current, publisher)
                 return self._kept(trust, current)
         except (OSError, ValueError, TimeoutError) as error:
             raise _refuse(
@@ -547,10 +619,27 @@ class EngineIndexClient:
                     raise ValueError("the index document is too large")
         return bytes(received)
 
-    def _refresh(self, trust: RuntimeTrust, now: int) -> VerifiedEngineIndex:
+    def _refresh(
+        self,
+        trust: RuntimeTrust,
+        now: int,
+        publisher: PublisherDocumentChecker | None,
+    ) -> VerifiedEngineIndex:
         """Fetch and verify the index, then keep it when it is not older."""
         document = self._fetch()
         index = verify_engine_index(document, trust, now=now)
+        try:
+            check_publisher_companion(
+                publisher,
+                publisher_document_name(self.address),
+                document,
+                lambda: fetch_engine_companion(self.address, self._transport),
+            )
+        except PqCompanionError:
+            raise _refuse(
+                "signature_refused",
+                "the index lacks a valid post-quantum signature",
+            ) from None
         digest = hashlib.sha256(document).hexdigest()
         retained = self._retained_or_none()
         if retained is not None and (

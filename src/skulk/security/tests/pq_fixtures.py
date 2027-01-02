@@ -7,6 +7,7 @@ with it. Nothing real may ever trust these keys.
 import base64
 import hashlib
 import json
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
@@ -16,6 +17,7 @@ from skulk.security.pq_companion import (
     context_bytes,
     signed_message,
 )
+from skulk.security.pq_feed import PqCheckResult, PqFeedGuard
 
 
 def fixture_key(label: str) -> MLDSA65PrivateKey:
@@ -107,3 +109,41 @@ def signed_policy(
         }
     ).encode()
     return data, companion(POLICY_PATH, data, root, policy=True)
+
+
+STORE_FEED = "skulkapps.foxlight.ai"
+"""The capability store's feed name, as its policy names it."""
+
+
+class PolicyChecker:
+    """A publisher-document checker holding a test store policy, without TUF.
+
+    It behaves as the store's trust client does after a refresh that accepted
+    the given policy: `required=None` means the store serves no policy.
+    """
+
+    def __init__(self, state_dir: Path, *, required: bool | None) -> None:
+        """Accept a test policy for the store feed, or none."""
+        self.guard = PqFeedGuard(fixture_root(STORE_FEED), state_dir / "pq-state.json")
+        if required is None:
+            self.guard.accept_policy(None, None)
+        else:
+            policy, policy_companion = signed_policy(STORE_FEED, required=required)
+            self.guard.accept_policy(policy, policy_companion)
+        self.checked: list[str] = []
+
+    def needs_publisher_companion(self) -> bool:
+        """Whether a publisher companion can change the outcome."""
+        return self.guard.needs_companion("publisher")
+
+    def check_publisher_document(
+        self, name: str, document: bytes, companion: bytes | None
+    ) -> PqCheckResult:
+        """Check one document under the test policy, recording its name."""
+        self.checked.append(name)
+        return self.guard.check("publisher", name, document, companion)
+
+
+def publisher_companion(name: str, data: bytes) -> bytes:
+    """A companion signed by the test policy's publisher key ("online")."""
+    return companion(name, data, fixture_key("online"))

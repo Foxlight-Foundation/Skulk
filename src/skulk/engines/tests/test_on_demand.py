@@ -27,7 +27,11 @@ from skulk.engines.on_demand import (
 )
 from skulk.extensions.capability_store import StoreTrustClient
 from skulk.extensions.runtime_artifacts import canonical_json
-from skulk.extensions.tests.store_repository import StoreRepository, trust_document
+from skulk.extensions.tests.store_repository import (
+    StoreRepository,
+    serve_pq_store_policy,
+    trust_document,
+)
 from skulk.facts.testing import NVIDIA_A40, make_facts
 from skulk.provisioning.engine_index import (
     ENGINE_INDEX_SIGNATURE_DOMAIN,
@@ -43,6 +47,7 @@ from skulk.provisioning.tests.engine_package_fixtures import (
     engine_descriptor_v2,
     sign_engine_claims,
 )
+from skulk.security.tests import pq_fixtures
 from skulk.shared.backends import ENGINE_PACKAGES_DISABLE_ENV
 from skulk.shared.types.node_facts import GpuDeviceFact, NodeFacts
 from skulk.store.config import SkulkConfig
@@ -598,3 +603,79 @@ def test_on_demand_installs_schema_2_package_and_verifies_descriptor(
     assert active.descriptor is not None
     assert active.descriptor.schema_version == 2
     assert active.descriptor.artifact_formats == ("safetensors",)
+
+
+def _post_quantum(store: _Store, tmp_path: Path, *, required: bool) -> None:
+    """Give the store a post-quantum policy and read engine trust under it."""
+    serve_pq_store_policy(store.repository, required=required)
+    store.trust = StoreTrustClient(
+        tmp_path / "engine-trust-pq",
+        embedded_root=tmp_path / "capability_store_root.json",
+        fetcher=store.repository.fetcher,
+        trust_target=ENGINE_TRUST_TARGET,
+        pq_root=pq_fixtures.fixture_root(pq_fixtures.STORE_FEED),
+    )
+
+
+def _sign_engine_documents(store: _Store, *, manifests: bool = True) -> None:
+    """Serve publisher companions for the index and, optionally, every manifest."""
+    index = f"{STORE}index-v1.json"
+    store.served[index + ".mldsa"] = pq_fixtures.publisher_companion(
+        "store.invalid/engines/index-v1.json", store.served[index]
+    )
+    if not manifests:
+        return
+    for address in [url for url in store.served if url.endswith("/manifest.json")]:
+        digest = address.rsplit("/", 2)[1]
+        name = (
+            f"engines.foxlight.ai/foxlight.tensorfold/rocm/{PLATFORM}/"
+            f"{digest}/manifest.json"
+        )
+        store.served[address + ".mldsa"] = pq_fixtures.publisher_companion(
+            name, store.served[address]
+        )
+
+
+def test_a_required_store_policy_installs_a_build_with_valid_companions(
+    store: _Store, strix: NodeFacts, tmp_path: Path
+) -> None:
+    _post_quantum(store, tmp_path, required=True)
+    _sign_engine_documents(store)
+
+    store.install(strix, store.digest)
+
+    active = read_engine_package_inventory(root=store.packages).active[TAG]
+    assert active.digest == store.digest
+    manifest = f"{STORE}foxlight.tensorfold/rocm/{store.digest}/manifest.json.mldsa"
+    assert manifest in store.seen
+    assert f"{STORE}index-v1.json.mldsa" in store.seen
+
+
+def test_a_required_store_policy_refuses_a_manifest_without_its_companion(
+    store: _Store, strix: NodeFacts, tmp_path: Path
+) -> None:
+    _post_quantum(store, tmp_path, required=True)
+    _sign_engine_documents(store, manifests=False)
+
+    assert _failed_step(store, strix, store.digest) == "the manifest check"
+
+
+def test_a_required_store_policy_offers_nothing_from_an_unsigned_index(
+    store: _Store, strix: NodeFacts, tmp_path: Path
+) -> None:
+    _post_quantum(store, tmp_path, required=True)
+
+    assert not store.refresh()
+    assert store.offers(strix) == {}
+
+
+def test_an_optional_store_policy_installs_without_companions(
+    store: _Store, strix: NodeFacts, tmp_path: Path
+) -> None:
+    _post_quantum(store, tmp_path, required=False)
+
+    store.install(strix, store.digest)
+
+    assert read_engine_package_inventory(root=store.packages).active[TAG].digest == (
+        store.digest
+    )

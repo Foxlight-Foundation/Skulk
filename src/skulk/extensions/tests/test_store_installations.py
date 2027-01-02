@@ -54,6 +54,7 @@ from skulk.extensions.runtime_manager import (
 from skulk.extensions.tests.store_repository import StoreRepository, trust_document
 from skulk.extensions.tests.test_runtime_install import artifacts
 from skulk.extensions.tests.test_runtime_service import OWNER_SOURCE, running, status
+from skulk.security.pq_publisher import PublisherDocumentChecker
 
 FEED = "https://skulkapps.foxlight.ai/releases/example/1/"
 PRIVATE = "https://private.example.test/"
@@ -241,8 +242,10 @@ async def _store_host(
             return httpx.Response(200, content=listing)
         return httpx.Response(404)
 
-    def downloads(root: Path) -> RuntimeDownloads:
-        return RuntimeDownloads(root, transport=httpx.MockTransport(feed))
+    def downloads(
+        root: Path, *, publisher: PublisherDocumentChecker | None = None
+    ) -> RuntimeDownloads:
+        return RuntimeDownloads(root, transport=httpx.MockTransport(feed), publisher=publisher)
 
     monkeypatch.setattr("skulk.extensions.runtime_manager.RuntimeDownloads", downloads)
     root = tmp_path / "manager"

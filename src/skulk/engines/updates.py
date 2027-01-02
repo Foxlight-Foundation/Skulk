@@ -41,6 +41,10 @@ from skulk.engines.on_demand import (
 )
 from skulk.extensions.capability_store import StoreTrustClient
 from skulk.extensions.runtime_artifacts import RuntimeTrust
+from skulk.provisioning.engine_companions import (
+    check_engine_manifest_companion,
+    read_bundle_companion,
+)
 from skulk.provisioning.engine_index import (
     ENGINE_STORE_URL,
     EngineChannel,
@@ -48,6 +52,7 @@ from skulk.provisioning.engine_index import (
     EngineIndexEntry,
     EngineIndexRefusedError,
     VerifiedEngineIndex,
+    fetch_engine_companion,
     installable_engine_packages,
 )
 from skulk.provisioning.engine_install import (
@@ -75,7 +80,7 @@ from skulk.provisioning.engine_packages import (
     engine_host_refusal,
     verify_engine_manifest,
 )
-from skulk.provisioning.engine_trust import load_engine_trust
+from skulk.provisioning.engine_trust import engine_trust_reader, load_engine_trust
 from skulk.shared.backends import (
     engine_packages_disabled,
     engine_packages_off_phrase,
@@ -195,9 +200,10 @@ def refresh_engine_discovery(
             f"engine packages are turned off on this node ({engine_packages_off_phrase()})",
         )
     current = now if now is not None else int(time.time())
-    trust = load_engine_trust(offline=offline, now=current, client=trust_client)
+    trust_reader = engine_trust_reader(trust_client)
+    trust = load_engine_trust(offline=offline, now=current, client=trust_reader)
     reader = index_client if index_client is not None else EngineIndexClient()
-    return reader.load(trust, offline=offline, now=current)
+    return reader.load(trust, offline=offline, now=current, publisher=trust_reader)
 
 
 def resolve_channel_target_build(
@@ -307,8 +313,14 @@ def stage_engine_package(
             raise EnginePackageRefusedError(
                 "source_unavailable", "manifest.json could not be read from the bundle"
             ) from None
-        trust = load_engine_trust(offline=offline, now=current, client=trust_client)
+        trust_reader = engine_trust_reader(trust_client)
+        trust = load_engine_trust(offline=offline, now=current, client=trust_reader)
         package = verify_engine_manifest(document, trust, now=current)
+        # A bundle copied from the store carries the manifest's companion
+        # beside it; its name is derived from the claims, not the folder.
+        check_engine_manifest_companion(
+            package, trust_reader, lambda: read_bundle_companion(bundle_path)
+        )
         if (
             package.claims.engine_id != engine_id
             or package.claims.lane != lane
@@ -357,8 +369,9 @@ def stage_engine_package(
                     on_target_resolved(existing.digest, 0)
                 return existing
 
+    trust_reader = engine_trust_reader(trust_client)
     trust: RuntimeTrust = load_engine_trust(
-        offline=offline, now=current, client=trust_client
+        offline=offline, now=current, client=trust_reader
     )
     if target_build is not None and target_build in trust.revoked_artifacts:
         raise EnginePackageRefusedError(
@@ -369,7 +382,9 @@ def stage_engine_package(
     entry: EngineIndexEntry | None = None
     if target_build is None:
         try:
-            index = reader.load(trust, offline=offline, now=current)
+            index = reader.load(
+                trust, offline=offline, now=current, publisher=trust_reader
+            )
         except EngineIndexRefusedError as refused:
             raise EnginePackageRefusedError(
                 "source_unavailable", f"{refused.code}: {refused}"
@@ -400,7 +415,9 @@ def stage_engine_package(
     else:
         resolved_digest = target_build
         with contextlib.suppress(EngineIndexRefusedError):
-            index = reader.load(trust, offline=offline, now=current)
+            index = reader.load(
+                trust, offline=offline, now=current, publisher=trust_reader
+            )
             entry = next(
                 (
                     candidate
@@ -424,8 +441,14 @@ def stage_engine_package(
         else f"{engine_id}/{lane}/{resolved_digest}"
     )
     base_url = store_url.rstrip("/") + "/" + relative_dir + "/"
-    document = _fetch_manifest(base_url + _MANIFEST_NAME, transport, cancel)
+    manifest_address = base_url + _MANIFEST_NAME
+    document = _fetch_manifest(manifest_address, transport, cancel)
     package = verify_engine_manifest(document, trust, now=current)
+    check_engine_manifest_companion(
+        package,
+        trust_reader,
+        lambda: fetch_engine_companion(manifest_address, transport),
+    )
     if (
         package.digest != resolved_digest
         or package.claims.engine_id != engine_id

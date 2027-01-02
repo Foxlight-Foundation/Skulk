@@ -15,6 +15,7 @@ from skulk.provisioning.engine_index import (
     MAX_ENGINE_INDEX_BYTES,
     EngineIndexClient,
     EngineIndexRefusedError,
+    fetch_engine_companion,
     installable_engine_packages,
     verify_engine_index,
 )
@@ -25,6 +26,8 @@ from skulk.provisioning.tests.engine_package_fixtures import (
     Claims,
     public_hex,
 )
+from skulk.security.pq_companion import MAX_COMPANION_BYTES
+from skulk.security.tests import pq_fixtures
 
 HOST = EngineHost(
     platform="linux-glibc-x86_64",
@@ -421,3 +424,123 @@ def test_index_v1_wire_shape_coexists_across_v1_and_v2_hosts(
     assert _offers(key, v1_build, v2_build, host=v2_host) == {
         "tensorfold-rocm": "2" * 64
     }
+
+
+INDEX_ADDRESS = "https://store.invalid/engines/index-v1.json"
+INDEX_NAME = "store.invalid/engines/index-v1.json"
+
+
+def _pq_client(
+    tmp_path: Path, served: dict[str, bytes], seen: list[str]
+) -> EngineIndexClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        content = served.get(str(request.url))
+        return (
+            httpx.Response(404)
+            if content is None
+            else httpx.Response(200, content=content)
+        )
+
+    return EngineIndexClient(
+        tmp_path / "engine-index",
+        base_url="https://store.invalid/engines",
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def test_a_fetched_index_is_checked_against_its_companion(
+    key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    document = _signed(key, _claims(_entry()))
+    served = {
+        INDEX_ADDRESS: document,
+        INDEX_ADDRESS + ".mldsa": pq_fixtures.publisher_companion(INDEX_NAME, document),
+    }
+    seen: list[str] = []
+    checker = pq_fixtures.PolicyChecker(tmp_path, required=True)
+
+    index = _pq_client(tmp_path, served, seen).load(
+        _trust(key), offline=False, now=NOW, publisher=checker
+    )
+
+    assert index.claims.revision == 1
+    assert checker.checked == [INDEX_NAME]
+    assert seen == [INDEX_ADDRESS, INDEX_ADDRESS + ".mldsa"]
+
+
+def test_a_store_without_a_policy_never_fetches_the_companion(
+    key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    seen: list[str] = []
+    client = _pq_client(
+        tmp_path, {INDEX_ADDRESS: _signed(key, _claims(_entry()))}, seen
+    )
+    checker = pq_fixtures.PolicyChecker(tmp_path, required=None)
+
+    client.load(_trust(key), offline=False, now=NOW, publisher=checker)
+
+    assert seen == [INDEX_ADDRESS]
+
+
+def test_an_optional_policy_takes_an_index_with_a_bad_companion(
+    key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    document = _signed(key, _claims(_entry()))
+    served = {
+        INDEX_ADDRESS: document,
+        INDEX_ADDRESS + ".mldsa": pq_fixtures.publisher_companion(INDEX_NAME, b"x"),
+    }
+    checker = pq_fixtures.PolicyChecker(tmp_path, required=False)
+
+    index = _pq_client(tmp_path, served, []).load(
+        _trust(key), offline=False, now=NOW, publisher=checker
+    )
+
+    assert index.claims.revision == 1
+
+
+def test_a_required_policy_refuses_an_index_without_a_valid_companion(
+    key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    """A classically valid index that lacks its companion looks like a forgery."""
+    first = _signed(key, _claims(_entry()))
+    served = {
+        INDEX_ADDRESS: first,
+        INDEX_ADDRESS + ".mldsa": pq_fixtures.publisher_companion(INDEX_NAME, first),
+    }
+    checker = pq_fixtures.PolicyChecker(tmp_path, required=True)
+    client = _pq_client(tmp_path, served, [])
+    client.load(_trust(key), offline=False, now=NOW, publisher=checker)
+
+    # A newer index arrives with no companion: the kept copy stays in force.
+    served[INDEX_ADDRESS] = _signed(key, _claims(revision=2))
+    kept = client.load(_trust(key), offline=False, now=NOW, publisher=checker)
+    assert kept.claims.revision == 1
+    assert client.kept(_trust(key), now=NOW).claims.revision == 1
+
+
+def test_with_nothing_kept_a_required_policy_leaves_no_index(
+    key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    served = {INDEX_ADDRESS: _signed(key, _claims(_entry()))}
+    checker = pq_fixtures.PolicyChecker(tmp_path, required=True)
+
+    with pytest.raises(EngineIndexRefusedError) as caught:
+        _pq_client(tmp_path, served, []).load(
+            _trust(key), offline=False, now=NOW, publisher=checker
+        )
+    assert caught.value.code == "index_unavailable"
+
+
+def test_an_oversized_or_slow_companion_counts_as_missing(tmp_path: Path) -> None:
+    served = {INDEX_ADDRESS + ".mldsa": b"x" * (MAX_COMPANION_BYTES + 1)}
+    client = _pq_client(tmp_path, served, [])
+    transport = client._transport  # pyright: ignore[reportPrivateUsage]
+    assert fetch_engine_companion(INDEX_ADDRESS, transport) is None
+    served[INDEX_ADDRESS + ".mldsa"] = b"{}"
+    assert fetch_engine_companion(INDEX_ADDRESS, transport) == b"{}"
+    assert (
+        fetch_engine_companion(INDEX_ADDRESS, transport, deadline_seconds=0.0)
+        is None
+    )

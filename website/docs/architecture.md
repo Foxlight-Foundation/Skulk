@@ -1238,7 +1238,7 @@ Skulk's signed feeds (the model registry, the capability store and the documents
 
 The phone link's inner TLS, the listener the relay forwards a paired phone's encrypted bytes to, prefers the hybrid key exchange X25519MLKEM768 and falls back to classical X25519 or P-256 for phones that do not offer it. On Skulk's Python 3.13 this comes from the bundled OpenSSL 3.5 defaults; a build with an older TLS library logs a warning and `skulk doctor` reports it.
 
-The model registry and capability store readers check companions on every refresh, but only for Foxlight's own feeds: Skulk embeds post-quantum roots for those, so a node pointed at another registry or a private catalog checks classical signatures only. Engine trust comes from the store's repository and is checked the same way. The store's catalog, which its publisher signs outside TUF, is checked under the store policy's publisher role; runtime releases and engine packages are not checked yet.
+The model registry and capability store readers check companions on every refresh, but only for Foxlight's own feeds: Skulk embeds post-quantum roots for those, so a node pointed at another registry or a private catalog checks classical signatures only. Engine trust comes from the store's repository and is checked the same way. The store's catalog, which its publisher signs outside TUF, is checked under the store policy's publisher role, and so are the engine package index, each engine package manifest (fetched or carried in a local bundle) and the release metadata of managed plugins installed from the store. Plugins from a private source with their own trust check classical signatures only.
 
 ## API adapters
 
