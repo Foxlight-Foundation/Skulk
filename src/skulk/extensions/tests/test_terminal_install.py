@@ -51,6 +51,7 @@ from skulk.extensions.runtime_selection import RuntimeSelection
 from skulk.extensions.terminal_install import TerminalInstaller
 from skulk.extensions.tests.test_runtime_install import artifacts
 from skulk.extensions.tests.test_runtime_service import OWNER_SOURCE
+from skulk.security.pq_publisher import PublisherDocumentChecker
 
 
 @dataclass
@@ -285,8 +286,10 @@ async def journey(
             content=metadata if name == "release.json" else read_private(source / name),
         )
 
-    def downloads(root: Path) -> RuntimeDownloads:
-        return RuntimeDownloads(root, transport=httpx.MockTransport(respond))
+    def downloads(
+        root: Path, *, publisher: PublisherDocumentChecker | None = None
+    ) -> RuntimeDownloads:
+        return RuntimeDownloads(root, transport=httpx.MockTransport(respond), publisher=publisher)
 
     def catalog(root: Path, *, store: StoreTrustClient | None = None) -> HostCatalog:
         return HostCatalog(root, transport=httpx.MockTransport(respond), store=store)

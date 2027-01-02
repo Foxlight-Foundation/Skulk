@@ -47,6 +47,7 @@ from skulk.extensions.tests.test_managed_services import connect, manager_fixtur
 from skulk.extensions.tests.test_native_runtime import OBJECT, native_fixture, sign
 from skulk.extensions.tests.test_runtime_install import artifacts
 from skulk.operator.pairing import PluginGrantUpdate
+from skulk.security.pq_publisher import PublisherDocumentChecker
 
 
 @pytest.mark.parametrize(
@@ -176,8 +177,10 @@ async def test_native_catalog_consent_reads_the_verified_inner_manifest(
 
     transport = httpx.MockTransport(respond)
 
-    def downloads(root: Path) -> RuntimeDownloads:
-        return RuntimeDownloads(root, transport=transport)
+    def downloads(
+        root: Path, *, publisher: PublisherDocumentChecker | None = None
+    ) -> RuntimeDownloads:
+        return RuntimeDownloads(root, transport=transport, publisher=publisher)
 
     monkeypatch.setattr("skulk.extensions.runtime_manager.RuntimeDownloads", downloads)
     manager = manager_fixture(tmp_path / "manager", monkeypatch)

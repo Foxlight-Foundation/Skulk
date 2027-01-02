@@ -881,8 +881,11 @@ class RuntimeDownloads:
                             raise ValueError("release metadata exceeds bound")
                         raw.extend(chunk)
                 runtime = await self.installer.inspect_metadata(bytes(raw))
-                if source.follows_store:
+                companion = (
                     await self._check_store_companion(source, bytes(raw))
+                    if source.follows_store
+                    else None
+                )
                 if source != self.source():
                     raise ValueError("release source changed")
                 reviews = self.directory / "reviews"
@@ -896,15 +899,22 @@ class RuntimeDownloads:
                         "release review history requires local maintenance"
                     )
                 write_private(destination, runtime.metadata)
+                self._retain_review_companion(runtime.digest, companion)
                 return self._review(runtime, source)
             except (httpx.HTTPError, TimeoutError):
                 raise ValueError("release metadata unavailable") from None
 
-    async def _check_store_companion(self, source: ReleaseSource, raw: bytes) -> None:
+    async def _check_store_companion(
+        self, source: ReleaseSource, raw: bytes
+    ) -> bytes | None:
         """Check a store-following release against its post-quantum companion.
 
         Runs after the classical signature verified and before the review is
         written, so a refused release leaves nothing to submit.
+
+        Returns:
+            The companion that was read, to retain beside the review, or None
+            when none was read.
 
         Raises:
             ValueError: The store requires post-quantum signatures and the
@@ -912,12 +922,10 @@ class RuntimeDownloads:
         """
         checker = self.publisher
         if checker is None:
-            return
-        parsed = urlsplit(source.base_url)
-        name = f"{parsed.hostname}{parsed.path}{source.metadata_filename}"
+            return None
         try:
             if not await asyncio.to_thread(checker.needs_publisher_companion):
-                return
+                return None
             try:
                 # The metadata read has its own deadline; a slow or trickling
                 # companion counts as missing, for the policy to judge.
@@ -926,12 +934,76 @@ class RuntimeDownloads:
             except TimeoutError:
                 companion = None
             await asyncio.to_thread(
-                checker.check_publisher_document, name, raw, companion
+                checker.check_publisher_document,
+                self._release_name(source),
+                raw,
+                companion,
             )
         except PqCompanionError:
             raise ValueError(
                 "release metadata lacks a valid post-quantum signature"
             ) from None
+        return companion
+
+    async def _recheck_review_companion(
+        self, source: ReleaseSource, runtime_digest: str, metadata: bytes
+    ) -> None:
+        """Judge a reviewed release's retained companion under the current policy.
+
+        A review written while the store's policy was optional can be
+        submitted, or recovered, after the store has started to require
+        post-quantum signatures; it must then meet that requirement too.
+        Nothing is fetched: the companion read at review time decides.
+
+        Raises:
+            ValueError: The store requires post-quantum signatures and the
+                reviewed release lacks a valid one.
+        """
+        checker = self.publisher
+        if checker is None or not source.follows_store:
+            return
+        try:
+            if not await asyncio.to_thread(checker.needs_publisher_companion):
+                return
+            try:
+                companion: bytes | None = read_private(
+                    self._review_companion_path(runtime_digest), MAX_COMPANION_BYTES
+                )
+            except FileNotFoundError:
+                companion = None
+            await asyncio.to_thread(
+                checker.check_publisher_document,
+                self._release_name(source),
+                metadata,
+                companion,
+            )
+        except PqCompanionError:
+            raise ValueError(
+                "release metadata lacks a valid post-quantum signature"
+            ) from None
+
+    def _retain_review_companion(
+        self, runtime_digest: str, companion: bytes | None
+    ) -> None:
+        """Keep the companion read with a review, or drop one an earlier review kept."""
+        path = self._review_companion_path(runtime_digest)
+        if companion is None:
+            if path.exists() or path.is_symlink():
+                remove_private(path)
+            return
+        private_directory(path.parent)
+        write_private(path, companion)
+
+    def _review_companion_path(self, runtime_digest: str) -> Path:
+        # Beside, not inside, the reviews directory, whose entry count bounds
+        # review history.
+        return self.directory / "review-companions" / (runtime_digest + ".mldsa")
+
+    @staticmethod
+    def _release_name(source: ReleaseSource) -> str:
+        """The served name a release's companion binds: host and path."""
+        parsed = urlsplit(source.base_url)
+        return f"{parsed.hostname}{parsed.path}{source.metadata_filename}"
 
     async def _download_companion(self, source: ReleaseSource) -> bytes | None:
         """Read the release metadata's ``.mldsa`` companion, or None if absent.
@@ -1041,6 +1113,7 @@ class RuntimeDownloads:
             runtime = await self.installer.inspect_metadata(metadata)
             if runtime.digest != request.runtime_digest:
                 raise ValueError("reviewed release differs")
+            await self._recheck_review_companion(source, runtime.digest, metadata)
             # Before the intent is journaled or a byte downloaded: a refusal
             # here leaves nothing to recover.
             self.installer.check_path_room(runtime)
@@ -1197,6 +1270,9 @@ class RuntimeDownloads:
             )
             if runtime.digest != prior.request.runtime_digest:
                 raise ValueError("reviewed release differs")
+            await self._recheck_review_companion(
+                source, runtime.digest, runtime.metadata
+            )
             # A retry cannot make the path shorter; say so instead of failing
             # the same way again.
             self.installer.check_path_room(runtime)

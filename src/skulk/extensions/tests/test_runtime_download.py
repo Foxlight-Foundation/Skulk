@@ -875,3 +875,49 @@ async def test_a_companion_is_not_fetched_when_it_cannot_matter(
     assert (await downloads.inspect()).version == "1.0.0"
     assert calls == ["/private/runtime.json"]
     await downloads.close()
+
+
+@pytest.mark.parametrize("sign", [_unsigned, _wrong], ids=["missing", "invalid"])
+async def test_a_review_from_an_optional_policy_is_refused_once_required(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sign: Callable[[bytes], bytes | None],
+) -> None:
+    """Submitting a review after the store starts requiring signatures meets that rule."""
+    downloads, calls = _following_store(
+        tmp_path, monkeypatch, required=False, sign=sign
+    )
+    review = await downloads.inspect()
+    downloads.publisher = pq_fixtures.PolicyChecker(tmp_path, required=True)
+    fetched = len(calls)
+
+    with pytest.raises(ValueError, match="post-quantum"):
+        await downloads.submit(
+            InstallRequest(
+                operation_id="c" * 32,
+                runtime_digest=review.runtime_digest,
+                expected_source_revision=1,
+            )
+        )
+    assert downloads.current() is None
+    # The retained companion decides; nothing is fetched again.
+    assert len(calls) == fetched
+    await downloads.close()
+
+
+async def test_a_review_with_a_valid_companion_is_accepted_once_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads, _ = _following_store(tmp_path, monkeypatch, required=False, sign=_signed)
+    review = await downloads.inspect()
+    downloads.publisher = pq_fixtures.PolicyChecker(tmp_path, required=True)
+
+    accepted = await downloads.submit(
+        InstallRequest(
+            operation_id="d" * 32,
+            runtime_digest=review.runtime_digest,
+            expected_source_revision=1,
+        )
+    )
+    assert accepted.state == "accepted"
+    await downloads.close()
