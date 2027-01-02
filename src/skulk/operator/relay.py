@@ -43,6 +43,7 @@ from skulk.operator.relay_protocol import (
     encode_heartbeat,
     load_connector_private_key,
 )
+from skulk.security.pq_tls import prefer_hybrid_key_exchange
 from skulk.shared.constants import SKULK_CONFIG_HOME
 from skulk.utils.pydantic_ext import FrozenModel
 
@@ -493,11 +494,16 @@ class OperatorRelayConfiguration(FrozenModel):
         )
 
     def server_ssl_context(self) -> ssl.SSLContext:
-        """Build the TLS 1.3 server context for the relay-only API listener."""
+        """Build the TLS 1.3 server context for the relay-only API listener.
+
+        The context prefers hybrid post-quantum key exchange (X25519MLKEM768)
+        and keeps classical fallback (`skulk.security.pq_tls`).
+        """
 
         _require_private_file(self.private_key_path)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
+        prefer_hybrid_key_exchange(context)
         try:
             context.load_cert_chain(self.certificate_path, self.private_key_path)
         except (OSError, ssl.SSLError) as exc:
