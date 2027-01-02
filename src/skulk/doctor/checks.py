@@ -21,11 +21,12 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, cast, final, get_args
+from typing import TYPE_CHECKING, Literal, cast, final, get_args
 
 from pydantic import ConfigDict
 
 from skulk.facts import derive_node_backends
+from skulk.security.pq_tls import offers_hybrid_by_default
 from skulk.shared.backends import engine_of
 from skulk.shared.types.node_facts import (
     CONFLICT_ERROR_CODES,
@@ -1288,10 +1289,6 @@ def _check_vllm_prerequisites(facts: NodeFacts) -> Sequence[CheckResult]:
 
 # --- post-quantum TLS ------------------------------------------------------
 
-_HYBRID_OPENSSL: Final = (3, 5)
-"""First OpenSSL release whose default TLS 1.3 groups put X25519MLKEM768 first."""
-
-
 def _check_post_quantum_tls(
     facts: NodeFacts,
     *,
@@ -1317,7 +1314,7 @@ def _check_post_quantum_tls(
     title = "Post-quantum TLS key exchange"
     name = library if library is not None else ssl.OPENSSL_VERSION
     numbers = version if version is not None else tuple(ssl.OPENSSL_VERSION_INFO[:3])
-    if name.startswith("OpenSSL") and numbers[:2] >= _HYBRID_OPENSSL:
+    if offers_hybrid_by_default(name, numbers):
         return [
             _ok(
                 check_id,
