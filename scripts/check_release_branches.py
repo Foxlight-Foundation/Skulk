@@ -1,6 +1,6 @@
 """Check that released work comes back to dev and that release PRs are complete.
 
-Two commands, both standard-library only so CI can run them without installing
+Three commands, both standard-library only so CI can run them without installing
 Skulk:
 
 ``backmerge``
@@ -14,6 +14,13 @@ Skulk:
     For a pull request into ``main`` that changes the project version, requires
     the changelog section, the release notes page, the docs sidebar entry and a
     matching lock file. A PR that leaves the version unchanged passes.
+
+``changelog``
+    For a pull request into ``dev`` that changes Skulk itself (anything under
+    ``src/``, ``dashboard-react/src/``, ``rust/`` or ``packaging/`` other than
+    tests), requires an addition to the changelog's ``[Unreleased]`` section or
+    a new released section (a back-merge). The ``changelog-check`` workflow
+    skips a PR labelled ``no-changelog``, for changes no user can notice.
 
 Merge commits are excluded from the back-merge report: a promotion from ``dev``
 adds a merge commit to ``main`` that brings nothing ``dev`` lacks, while a
@@ -45,6 +52,15 @@ CHANGELOG_PATH: Final = "CHANGELOG.md"
 SIDEBAR_PATH: Final = "website/sidebars.ts"
 LOCK_PATH: Final = "uv.lock"
 PYPROJECT_PATH: Final = "pyproject.toml"
+
+
+PRODUCT_PREFIXES: Final = ("src/", "dashboard-react/src/", "rust/", "packaging/")
+"""Paths whose changes ship to users and so need a changelog line."""
+
+_TEST_PATTERN: Final = re.compile(
+    r"(^|/)(tests?|__tests__|__snapshots__)/|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec|stories)\.[jt]sx?$"
+)
+_SECTION_HEADING: Final = re.compile(r"^## \[([^\]]+)\]", re.MULTILINE)
 
 
 def run_git(arguments: Sequence[str]) -> str:
@@ -228,6 +244,73 @@ def read_release_tree(root: Path) -> ReleaseTree:
     )
 
 
+def product_changes(changed_paths: Sequence[str]) -> list[str]:
+    """Return the changed paths that ship to users, leaving out tests.
+
+    Args:
+        changed_paths: Repository-relative paths the pull request changes.
+    """
+    return [
+        path
+        for path in changed_paths
+        if path.startswith(PRODUCT_PREFIXES) and _TEST_PATTERN.search(path) is None
+    ]
+
+
+def changelog_sections(changelog: str) -> dict[str, str]:
+    """Split a changelog into its ``## [name]`` sections, keyed by name.
+
+    Each value is the section's body, without its heading. Text before the first
+    section is dropped.
+    """
+    headings = list(_SECTION_HEADING.finditer(changelog))
+    sections: dict[str, str] = {}
+    for index, heading in enumerate(headings):
+        end = (
+            headings[index + 1].start() if index + 1 < len(headings) else len(changelog)
+        )
+        sections[heading.group(1)] = changelog[heading.end() : end].strip()
+    return sections
+
+
+def changelog_problem(
+    changed_paths: Sequence[str], base_changelog: str, head_changelog: str
+) -> str | None:
+    """Say why a dev pull request needs a changelog line, or None when it passes.
+
+    A PR passes when it changes nothing that ships, when it adds to the
+    ``[Unreleased]`` section, or when it adds a released section (a back-merge
+    from ``main`` brings its release's section with it).
+
+    Args:
+        changed_paths: Paths the PR changes.
+        base_changelog: ``CHANGELOG.md`` at the PR's merge base.
+        head_changelog: ``CHANGELOG.md`` in the PR.
+    """
+    shipped = product_changes(changed_paths)
+    if not shipped:
+        return None
+    base = changelog_sections(base_changelog)
+    head = changelog_sections(head_changelog)
+    base_lines = set(base.get("Unreleased", "").splitlines())
+    added = [
+        line
+        for line in head.get("Unreleased", "").splitlines()
+        if line.strip() and line not in base_lines
+    ]
+    released = [name for name in head if name != "Unreleased" and name not in base]
+    if added or released:
+        return None
+    listed = ", ".join(f"`{path}`" for path in shipped[:5])
+    more = f" and {len(shipped) - 5} more" if len(shipped) > 5 else ""
+    return (
+        f"This PR changes Skulk ({listed}{more}) but adds nothing under "
+        f"`## [Unreleased]` in {CHANGELOG_PATH}. Add a line saying what a user will "
+        "notice, in plain words. If no user can notice the change, add the "
+        "`no-changelog` label."
+    )
+
+
 def _write_github_output(path: str | None, values: dict[str, str]) -> None:
     if path is None:
         return
@@ -241,7 +324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     ``backmerge`` exits 0 whether or not ``dev`` is behind: the workflow reads
     ``status`` and manages the issue. ``release-pr`` exits 1 when a release PR
-    is incomplete, failing the check.
+    is incomplete, and ``changelog`` exits 1 when a PR that ships a change adds
+    no changelog line, failing the check.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -259,7 +343,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     release.add_argument(
         "--root", type=Path, default=Path("."), help="the PR's checked-out tree"
     )
+    changelog = commands.add_parser(
+        "changelog", help="check a PR into dev adds a changelog line"
+    )
+    changelog.add_argument("--base", default="origin/dev", help="the PR's base ref")
+    changelog.add_argument(
+        "--root", type=Path, default=Path("."), help="the PR's checked-out tree"
+    )
     arguments = parser.parse_args(argv)
+
+    if arguments.command == "changelog":
+        merge_base = run_git(["merge-base", arguments.base, "HEAD"]).strip()
+        changed = run_git(["diff", "--name-only", merge_base, "HEAD"]).split()
+        problem = changelog_problem(
+            changed,
+            run_git(["show", f"{merge_base}:{CHANGELOG_PATH}"]),
+            (arguments.root / CHANGELOG_PATH).read_text(),
+        )
+        if problem is not None:
+            print(problem)
+            return 1
+        print("changelog: nothing that ships changed, or the changelog has the change")
+        return 0
 
     if arguments.command == "backmerge":
         report = backmerge_report(run_git, arguments.main, arguments.dev)

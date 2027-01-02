@@ -10,8 +10,11 @@ from scripts.check_release_branches import (
     BackmergeReport,
     ReleaseTree,
     backmerge_report,
+    changelog_problem,
+    changelog_sections,
     main,
     parse_version,
+    product_changes,
     release_pr_problems,
 )
 
@@ -194,3 +197,105 @@ def test_real_history_excludes_promotion_merges(
     )
     assert "Hotfix on main" in body.read_text()
     assert output.read_text() == "status=behind\n"
+
+
+_BASE_CHANGELOG = (
+    "# Changelog\n\n## [Unreleased]\n\n- Earlier change.\n\n"
+    "## [2.6.1] - 2026-12-28\n\n- Fix.\n"
+)
+
+
+def test_a_shipped_change_without_a_changelog_line_fails() -> None:
+    problem = changelog_problem(
+        ["src/skulk/main.py", "src/skulk/utils/tests/test_pydantic_ext.py"],
+        _BASE_CHANGELOG,
+        _BASE_CHANGELOG,
+    )
+    assert problem is not None
+    assert "`src/skulk/main.py`" in problem
+    assert "test_pydantic_ext" not in problem
+    assert "no-changelog" in problem
+
+
+def test_a_line_under_unreleased_passes() -> None:
+    head = _BASE_CHANGELOG.replace(
+        "- Earlier change.\n", "- Earlier change.\n- Skulk starts faster.\n"
+    )
+    assert changelog_problem(["src/skulk/main.py"], _BASE_CHANGELOG, head) is None
+
+
+def test_a_line_added_to_an_old_release_does_not_count() -> None:
+    head = _BASE_CHANGELOG.replace("- Fix.\n", "- Fix.\n- Sneaked in.\n")
+    assert changelog_problem(["src/skulk/main.py"], _BASE_CHANGELOG, head) is not None
+
+
+def test_a_back_merge_bringing_a_released_section_passes() -> None:
+    head = _BASE_CHANGELOG.replace(
+        "## [2.6.1]", "## [2.6.2] - 2027-01-05\n\n- Hotfix.\n\n## [2.6.1]"
+    )
+    assert changelog_problem(["src/skulk/main.py"], _BASE_CHANGELOG, head) is None
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        ["scripts/check_release_branches.py", ".github/workflows/ci.yml"],
+        ["website/docs/api-guide.md", "README.md"],
+        ["src/skulk/api/tests/test_main.py", "dashboard-react/src/x.test.tsx"],
+        ["dashboard-react/src/components/Card.stories.tsx"],
+    ],
+)
+def test_changes_that_do_not_ship_pass(changed: list[str]) -> None:
+    assert changelog_problem(changed, _BASE_CHANGELOG, _BASE_CHANGELOG) is None
+
+
+def test_product_changes_cover_each_shipped_tree() -> None:
+    assert product_changes(
+        [
+            "src/skulk/main.py",
+            "dashboard-react/src/App.tsx",
+            "rust/networking/src/swarm.rs",
+            "packaging/skulk-mlx-video/pyproject.toml",
+            "dashboard-react/package.json",
+            "docs/x.md",
+        ]
+    ) == [
+        "src/skulk/main.py",
+        "dashboard-react/src/App.tsx",
+        "rust/networking/src/swarm.rs",
+        "packaging/skulk-mlx-video/pyproject.toml",
+    ]
+
+
+def test_changelog_sections_split_on_headings() -> None:
+    sections = changelog_sections(_BASE_CHANGELOG)
+    assert list(sections) == ["Unreleased", "2.6.1"]
+    assert sections["Unreleased"] == "- Earlier change."
+
+
+def test_the_changelog_command_reads_a_real_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _git(repository, "init", "-q", "-b", "dev")
+    _git(repository, "config", "user.email", "test@example.com")
+    _git(repository, "config", "user.name", "Test")
+    (repository / "CHANGELOG.md").write_text(_BASE_CHANGELOG)
+    (repository / "src").mkdir()
+    (repository / "src" / "main.py").write_text("print('a')\n")
+    _git(repository, "add", ".")
+    _git(repository, "commit", "-q", "-m", "base")
+    _git(repository, "checkout", "-q", "-b", "feature")
+    (repository / "src" / "main.py").write_text("print('b')\n")
+    _git(repository, "commit", "-q", "-am", "change what ships")
+    monkeypatch.chdir(repository)
+
+    assert main(["changelog", "--base", "dev"]) == 1
+    assert "adds nothing under `## [Unreleased]`" in capsys.readouterr().out
+
+    (repository / "CHANGELOG.md").write_text(
+        _BASE_CHANGELOG.replace("- Earlier change.\n", "- Earlier change.\n- New.\n")
+    )
+    _git(repository, "commit", "-q", "-am", "say what changed")
+    assert main(["changelog", "--base", "dev"]) == 0

@@ -570,7 +570,7 @@ overlap, and make sure `dev` carries a version after `main`'s. Otherwise the
 next release from `dev` silently drops the fix, and `dev` builds carry the
 released version number.
 
-Two workflows enforce this:
+Three workflows enforce this:
 
 - `backmerge-alarm` opens one "Back-merge main into dev" issue (label
   `backmerge`) whenever `main` has ordinary commits `dev` lacks, or `dev`'s
@@ -583,12 +583,19 @@ Two workflows enforce this:
   `website/sidebars.ts`, and `uv.lock` at the same version. A placeholder such
   as `## [X.Y.Z] - Unreleased` keeps it red until the date is set at
   promotion.
+- `changelog-check` fails a pull request into `dev` that changes what ships
+  (`src/`, `dashboard-react/src/`, `rust/` or `packaging/`, tests aside)
+  without adding a line under `## [Unreleased]` in `CHANGELOG.md`. Write the
+  line for users: what they will notice, in plain words. A back-merge passes
+  because it brings its release's section. A change no user can notice, such
+  as a refactor or a CI change, takes the `no-changelog` label instead.
 
-Both run `scripts/check_release_branches.py`, which you can run locally:
+All three run `scripts/check_release_branches.py`, which you can run locally:
 
 ```bash
 python3 scripts/check_release_branches.py backmerge
 python3 scripts/check_release_branches.py release-pr --base origin/main
+python3 scripts/check_release_branches.py changelog --base origin/dev
 ```
 
 ### Fresh-install release qualification

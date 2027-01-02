@@ -1,0 +1,35 @@
+# A pull request into dev that changes what ships (src/, dashboard-react/src/,
+# rust/, packaging/, tests aside) must add a line under [Unreleased] in
+# CHANGELOG.md, written for users. Release notes are then ready at the cut
+# instead of being reconstructed from commits. A change no user can notice
+# takes the `no-changelog` label instead.
+name: changelog-check
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+        with:
+          fetch-depth: 0
+      - name: Check the changelog has the change
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "$BASE_REF"
+          python3 scripts/check_release_branches.py changelog --base "origin/$BASE_REF"
+      - name: Skipped by the no-changelog label
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+        run: echo "labelled no-changelog; no changelog line required"
