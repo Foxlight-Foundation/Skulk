@@ -7,6 +7,9 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Skulk starts faster and uses less memory. Loading its code on a Mac takes
+  about 0.6 seconds instead of 4.7, and about 60 MB less memory. A machine
+  started with `--no-api` no longer loads the API and dashboard code at all.
 - Models on a Mac stop at every end marker their publisher lists. Skulk read only
   one and knew the rest by model name, so some replies ended in a stray marker
   such as `<turn|>`, and GLM-4.7 was given the markers of a different model.

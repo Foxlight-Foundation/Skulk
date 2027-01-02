@@ -2808,7 +2808,10 @@ squash or rebase) the same day, and `dev` then carries a version after
 `main`'s. The `backmerge-alarm` workflow keeps a "Back-merge main into dev"
 issue open until that is true; `release-pr-check` fails a version-changing PR
 into `main` without a dated changelog section, release notes page, sidebar
-entry and matching `uv.lock`. Both use `scripts/check_release_branches.py`;
+entry and matching `uv.lock`; `changelog-check` fails a PR into `dev` that
+changes `src/`, `dashboard-react/src/`, `rust/` or `packaging/` (tests aside)
+without a user-facing line under `## [Unreleased]`, unless it carries the
+`no-changelog` label. All three use `scripts/check_release_branches.py`;
 see CONTRIBUTING.md "Hotfixes, back-merges and release notes".
 
 ### Experimental code stays out of dev
