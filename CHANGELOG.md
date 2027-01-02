@@ -46,6 +46,12 @@ This project records release notes here and mirrors public-facing notes in
   It was greyed out without a reason, which is what most people saw: browsers
   only allow it over HTTPS or on `localhost`.
 
+## [2.6.1] - 2026-12-28
+
+- Sovereign can check and save newer OpenFace archives, including large
+  models and repositories with nested folders. File verification stays on.
+- Find reuses checks for an unchanged catalog between searches.
+
 ## [2.6.0] - 2026-12-26
 
 - A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
