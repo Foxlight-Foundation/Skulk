@@ -12,6 +12,10 @@
 # Windows node must receive needs a bindings version bump before it is
 # published again.
 #
+# The same triggers also build the bindings from source on Linux amd64 and
+# arm64, in a bare container with only what install.sh installs
+# (`linux-source-build`); nothing from that job is published.
+#
 # Build runs on pull requests and dev pushes that touch the bindings, the
 # workspace manifests, this workflow or its scripts, and on manual dispatch
 # without `sign` or `publish`. Each build smoke-tests its wheel and records the
@@ -170,6 +174,81 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
           retention-days: 30
+
+  linux-source-build:
+    # Linux nodes build the bindings from source when `uv sync` runs, on a
+    # machine that has only what install.sh provides: build-essential, git,
+    # curl and a minimal rustup toolchain. GitHub's runner images also carry
+    # CMake and clang, which would hide a dependency a fresh box lacks (the
+    # aws-lc-rs TLS provider the Zenoh data plane uses for hybrid
+    # post-quantum key exchange compiles C), so this builds inside a bare
+    # Ubuntu container on both Linux architectures. It then starts the swarm
+    # from the installed package, and on arm64 runs the Zenoh TLS link's
+    # hybrid and classical handshake tests, which the main pipeline runs on
+    # amd64 only.
+    if: github.event_name != 'workflow_dispatch' || (!inputs.sign && !inputs.publish)
+    name: Linux source build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        # Container jobs default to sh (dash), which rejects pipefail.
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install what install.sh installs, and nothing else
+        run: |
+          set -euo pipefail
+          install_prerequisites() {
+            rm -rf /var/lib/apt/lists/*
+            apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=3 || return
+            apt-get install -y -qq -o Acquire::Retries=3 --no-install-recommends "$@"
+          }
+          install_prerequisites git curl ca-certificates build-essential \
+            || install_prerequisites git curl ca-certificates build-essential
+          # The point of this job: no CMake or clang on the machine.
+          if command -v cmake || command -v clang; then
+            echo "the container has a build tool a fresh box does not" >&2
+            exit 1
+          fi
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Show that the build links aws-lc
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo tree --locked -p skulk_pyo3_bindings -e normal -i aws-lc-sys
+
+      - name: Build and install the bindings as uv sync does
+        run: |
+          set -euo pipefail
+          uv venv --python 3.13 smoke
+          uv pip install --python smoke/bin/python ./rust/skulk_pyo3_bindings
+
+      - name: Import the bindings and start the swarm
+        env:
+          # An isolated private-network key: this swarm must never be able to
+          # join another Skulk network reachable from the runner.
+          SKULK_LIBP2P_NAMESPACE: bindings-linux-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+        run: smoke/bin/python scripts/smoke_bindings_wheel.py
+
+      - name: Hybrid and classical Zenoh TLS handshakes on arm64
+        if: matrix.arch == 'arm64'
+        run: cargo test --locked --manifest-path rust/vendor/zenoh-link-tls/Cargo.toml --lib
 
   rehearse-signing:
     # Everything the signing job does, except Azure: a certificate made here
