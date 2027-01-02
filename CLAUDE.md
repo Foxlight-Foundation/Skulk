@@ -630,7 +630,12 @@ the fork's whole history, about 177 MB for mflux). The Rust bindings
 `.github/workflows/bindings-wheel.yml`: it builds the `win_amd64` CPython 3.13
 wheel on pull requests and `dev` pushes that touch `rust/**`, the workspace
 manifests or the workflow, checks the wheel's name, then installs it and starts
-the swarm on an isolated `SKULK_LIBP2P_NAMESPACE`. The same run rehearses
+the swarm on an isolated `SKULK_LIBP2P_NAMESPACE`. Its `linux-source-build`
+job builds the bindings from source as `uv sync` does on Linux amd64 and
+arm64, inside a bare `ubuntu:24.04` container holding only what `install.sh`
+installs (no CMake or clang, which the aws-lc-rs TLS provider could otherwise
+hide behind), starts the swarm, and runs the Zenoh TLS link's hybrid
+handshake tests on arm64. The same run rehearses
 signing: a certificate made on the runner and trusted by nobody signs the
 library, the signature check must refuse it, and the wheel rebuilt around the
 signed library must install and start the swarm. Signing never builds:
