@@ -1,6 +1,7 @@
 """Signed release downloads, durable acceptance and refusal before execution."""
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -26,6 +27,7 @@ from skulk.extensions.runtime_integrity import (
 )
 from skulk.extensions.runtime_selection import RuntimeSelector
 from skulk.extensions.tests.test_runtime_install import artifacts
+from skulk.security.tests import pq_fixtures
 
 
 def _fixed_path_excess(*_paths_and_wheels: object) -> int:
@@ -750,4 +752,126 @@ async def test_recovery_never_reseals_completed_or_moves_selected_generation(
         assert RuntimeSelector(downloads.root).current() is not None
     else:
         assert read_private(generation / "artifacts" / "bundle.pyz") == b"tampered"
+    await downloads.close()
+
+
+
+_RELEASE_NAME = "releases.example.test/private/runtime.json"
+_COMPANION_PATH = "/private/runtime.json.mldsa"
+
+
+def _following_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    required: bool | None,
+    sign: Callable[[bytes], bytes | None],
+    follows_store: bool = True,
+) -> tuple[RuntimeDownloads, list[str]]:
+    """An installation whose feed may serve a release companion, under a test policy.
+
+    Args:
+        sign: Returns the companion to serve for the release metadata, or None
+            to serve none.
+    """
+    source = tmp_path / "source"
+    metadata, trust, host = artifacts(source)
+    root = tmp_path / "installation"
+    write_private(root / "publisher-trust.json", trust.model_dump_json().encode())
+    write_private(
+        root / "release-source.json",
+        ReleaseSource(
+            revision=1,
+            base_url="https://releases.example.test/private/",
+            metadata_filename="runtime.json",
+            follows_store=follows_store,
+        )
+        .model_dump_json()
+        .encode(),
+    )
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    calls: list[str] = []
+    companion = sign(metadata)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/private/runtime.json":
+            return httpx.Response(200, content=metadata)
+        if request.url.path == _COMPANION_PATH and companion is not None:
+            return httpx.Response(200, content=companion)
+        return httpx.Response(404)
+
+    return (
+        RuntimeDownloads(
+            root,
+            transport=httpx.MockTransport(respond),
+            publisher=pq_fixtures.PolicyChecker(tmp_path, required=required),
+        ),
+        calls,
+    )
+
+
+def _signed(metadata: bytes) -> bytes:
+    return pq_fixtures.publisher_companion(_RELEASE_NAME, metadata)
+
+
+def _unsigned(_metadata: bytes) -> bytes | None:
+    return None
+
+
+def _wrong(_metadata: bytes) -> bytes:
+    return pq_fixtures.publisher_companion(_RELEASE_NAME, b"another release")
+
+
+async def test_a_store_release_with_a_valid_companion_is_reviewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads, calls = _following_store(
+        tmp_path, monkeypatch, required=True, sign=_signed
+    )
+    review = await downloads.inspect()
+    assert review.version == "1.0.0"
+    assert calls == ["/private/runtime.json", _COMPANION_PATH]
+    await downloads.close()
+
+
+@pytest.mark.parametrize("sign", [_unsigned, _wrong], ids=["missing", "invalid"])
+async def test_a_required_store_policy_refuses_a_release_before_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sign: Callable[[bytes], bytes | None],
+) -> None:
+    downloads, _ = _following_store(tmp_path, monkeypatch, required=True, sign=sign)
+    with pytest.raises(ValueError, match="post-quantum"):
+        await downloads.inspect()
+    reviews = downloads.directory / "reviews"
+    assert not reviews.exists() or not any(reviews.iterdir())
+    await downloads.close()
+
+
+@pytest.mark.parametrize("sign", [_unsigned, _wrong], ids=["missing", "invalid"])
+async def test_an_optional_store_policy_reports_and_reviews(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sign: Callable[[bytes], bytes | None],
+) -> None:
+    downloads, _ = _following_store(tmp_path, monkeypatch, required=False, sign=sign)
+    assert (await downloads.inspect()).version == "1.0.0"
+    await downloads.close()
+
+
+@pytest.mark.parametrize("required", [None, True])
+async def test_a_companion_is_not_fetched_when_it_cannot_matter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: bool | None
+) -> None:
+    """No store policy, or a private source with its own trust: no post-quantum check."""
+    downloads, calls = _following_store(
+        tmp_path,
+        monkeypatch,
+        required=required,
+        sign=_unsigned,
+        follows_store=required is None,
+    )
+    assert (await downloads.inspect()).version == "1.0.0"
+    assert calls == ["/private/runtime.json"]
     await downloads.close()

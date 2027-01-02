@@ -62,6 +62,16 @@ def engine_trust_client(
     )
 
 
+def engine_trust_reader(client: StoreTrustClient | None) -> StoreTrustClient:
+    """Return ``client``, or the node's own engine trust client when it is None.
+
+    Callers that load engine trust and then check a post-quantum companion
+    under the store's policy use one reader for both, so the companion is
+    checked under the policy that reader's refresh accepted.
+    """
+    return client if client is not None else engine_trust_client()
+
+
 def load_engine_trust(
     *,
     offline: bool,
@@ -96,7 +106,7 @@ def load_engine_trust(
         Writes TUF metadata and the retained document under the client's
         cache directory.
     """
-    reader = client if client is not None else engine_trust_client()
+    reader = engine_trust_reader(client)
     if reader.trust_target != ENGINE_TRUST_TARGET:
         # A client for any other target holds a different authority's keys.
         raise EnginePackageRefusedError(

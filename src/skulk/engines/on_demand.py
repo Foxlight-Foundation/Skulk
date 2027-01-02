@@ -41,6 +41,7 @@ from skulk.extensions.capability_store import (
     StoreTrustUnavailableError,
 )
 from skulk.extensions.runtime_artifacts import RuntimeTrust, current_platform
+from skulk.provisioning.engine_companions import check_engine_manifest_companion
 from skulk.provisioning.engine_index import (
     ENGINE_STORE_URL,
     EngineChannel,
@@ -48,6 +49,7 @@ from skulk.provisioning.engine_index import (
     EngineIndexEntry,
     EngineIndexRefusedError,
     VerifiedEngineIndex,
+    fetch_engine_companion,
     installable_engine_packages,
 )
 from skulk.provisioning.engine_install import (
@@ -69,7 +71,11 @@ from skulk.provisioning.engine_packages import (
     engine_host_refusal,
     verify_engine_manifest,
 )
-from skulk.provisioning.engine_trust import engine_trust_client, load_engine_trust
+from skulk.provisioning.engine_trust import (
+    engine_trust_client,
+    engine_trust_reader,
+    load_engine_trust,
+)
 from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
 from skulk.shared.backends import engine_packages_disabled, package_engine_of
 from skulk.shared.models.engine_memory_settings import (
@@ -861,9 +867,10 @@ def refresh_engine_package_list(
     if not on_demand_gates_pass(environ):
         return False
     try:
-        trust = load_engine_trust(offline=False, now=now, client=trust_client)
+        trust_reader = engine_trust_reader(trust_client)
+        trust = load_engine_trust(offline=False, now=now, client=trust_reader)
         reader = index_client if index_client is not None else EngineIndexClient()
-        reader.load(trust, offline=False, now=now)
+        reader.load(trust, offline=False, now=now, publisher=trust_reader)
     except (EnginePackageRefusedError, EngineIndexRefusedError, OSError, ValueError):
         return False
     return True
@@ -993,9 +1000,10 @@ def install_engine_package_on_demand(
                     raise EnginePackageInstallError(
                         "the package download", f"{refused.code}: {refused}"
                     ) from None
+    trust_reader = engine_trust_reader(trust_client)
     try:
         trust: RuntimeTrust = load_engine_trust(
-            offline=False, now=current, client=trust_client
+            offline=False, now=current, client=trust_reader
         )
     except EnginePackageRefusedError as refused:
         raise EnginePackageInstallError(
@@ -1003,7 +1011,7 @@ def install_engine_package_on_demand(
         ) from None
     reader = index_client if index_client is not None else EngineIndexClient()
     try:
-        index = reader.load(trust, offline=False, now=current)
+        index = reader.load(trust, offline=False, now=current, publisher=trust_reader)
     except EngineIndexRefusedError as refused:
         raise EnginePackageInstallError(
             "the package list check", str(refused)
@@ -1023,14 +1031,20 @@ def install_engine_package_on_demand(
             f"the build this placement names for {backend_tag} is no longer published",
         )
     directory = store_url.rstrip("/") + "/" + entry.directory + "/"
+    manifest_address = directory + _MANIFEST_NAME
     try:
-        document = _fetch_manifest(directory + _MANIFEST_NAME, transport)
+        document = _fetch_manifest(manifest_address, transport)
     except (httpx.HTTPError, OSError, ValueError) as error:
         raise EnginePackageInstallError(
             "the manifest download", f"{type(error).__name__}: {error}"
         ) from None
     try:
         package = verify_engine_manifest(document, trust, now=current)
+        check_engine_manifest_companion(
+            package,
+            trust_reader,
+            lambda: fetch_engine_companion(manifest_address, transport),
+        )
         if (
             package.digest != expected_build
             or package.claims.backend_tag != backend_tag

@@ -32,7 +32,11 @@ from skulk.engines.updates import (
 )
 from skulk.extensions.capability_store import StoreTrustClient
 from skulk.extensions.runtime_artifacts import canonical_json
-from skulk.extensions.tests.store_repository import StoreRepository, trust_document
+from skulk.extensions.tests.store_repository import (
+    StoreRepository,
+    serve_pq_store_policy,
+    trust_document,
+)
 from skulk.facts.testing import make_facts
 from skulk.provisioning.engine_index import (
     ENGINE_INDEX_SIGNATURE_DOMAIN,
@@ -46,7 +50,7 @@ from skulk.provisioning.engine_install import (
     reconcile_engine_installations,
     rollback_engine_generation,
 )
-from skulk.provisioning.engine_packages import EngineLane
+from skulk.provisioning.engine_packages import EngineLane, EnginePackageRefusedError
 from skulk.provisioning.engine_trust import ENGINE_TRUST_TARGET, engine_trust_client
 from skulk.provisioning.tests.engine_package_fixtures import (
     PUBLISHER,
@@ -54,6 +58,7 @@ from skulk.provisioning.tests.engine_package_fixtures import (
     engine_claims,
     sign_engine_claims,
 )
+from skulk.security.tests import pq_fixtures
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.engine_packages import EnginePackageOperation
 from skulk.shared.types.engine_pins import EnginePackagePin, with_engine_pins
@@ -1077,3 +1082,95 @@ def test_concurrent_change_engine_package_enforces_expected_active_build_atomica
     assert refusal_code == "active_build_changed"
     assert active_engine_generation(ENGINE_ID, LANE, root=packages) == winner_target
     assert rollback_engine_generation(ENGINE_ID, LANE, root=packages) == build_a.digest
+
+
+def _post_quantum_trust(store: _UpdateStore, *, required: bool) -> None:
+    """Read the store's engine trust under a test post-quantum policy."""
+    serve_pq_store_policy(store.repository, required=required)
+    store.trust = StoreTrustClient(
+        store.root / "engine-trust-pq",
+        embedded_root=store.root / "capability_store_root.json",
+        fetcher=store.repository.fetcher,
+        trust_target=ENGINE_TRUST_TARGET,
+        pq_root=pq_fixtures.fixture_root(pq_fixtures.STORE_FEED),
+    )
+
+
+def _manifest_name(digest: str) -> str:
+    return f"engines.foxlight.ai/{ENGINE_ID}/{LANE}/{PLATFORM}/{digest}/manifest.json"
+
+
+def _stage_bundle(store: _UpdateStore, strix: NodeFacts, bundle: Path) -> str:
+    return stage_engine_package(
+        ENGINE_ID,
+        LANE,
+        strix,
+        bundle_path=bundle,
+        offline=False,
+        trust_client=store.trust,
+        index_client=store.index,
+        transport=store.transport,
+        store_url=STORE,
+        root=store.packages,
+        platform_name=PLATFORM,
+        now=store.now,
+    ).digest
+
+
+def test_a_local_bundle_carries_its_manifest_companion(
+    store: _UpdateStore, strix: NodeFacts, tmp_path: Path
+) -> None:
+    """The companion's name comes from the claims, so a copied bundle verifies."""
+    _post_quantum_trust(store, required=True)
+    bundle = store.write_local_bundle(store.build_1, tmp_path / "bundle")
+    (bundle / "manifest.json.mldsa").write_bytes(
+        pq_fixtures.publisher_companion(
+            _manifest_name(store.build_1), (bundle / "manifest.json").read_bytes()
+        )
+    )
+
+    assert _stage_bundle(store, strix, bundle) == store.build_1
+
+
+def test_a_required_store_policy_refuses_a_bundle_without_its_companion(
+    store: _UpdateStore, strix: NodeFacts, tmp_path: Path
+) -> None:
+    _post_quantum_trust(store, required=True)
+    bundle = store.write_local_bundle(store.build_1, tmp_path / "bundle")
+
+    with pytest.raises(EnginePackageRefusedError) as caught:
+        _stage_bundle(store, strix, bundle)
+    assert caught.value.code == "signature_refused"
+
+
+def test_a_required_store_policy_checks_a_fetched_manifest_by_exact_build(
+    store: _UpdateStore, strix: NodeFacts
+) -> None:
+    """The direct exact-build fetch is checked even when the index does not list it."""
+    _post_quantum_trust(store, required=True)
+    address = f"{STORE}{ENGINE_ID}/{LANE}/{store.build_1}/manifest.json"
+
+    def stage() -> str:
+        return stage_engine_package(
+            ENGINE_ID,
+            LANE,
+            strix,
+            target_build=store.build_1,
+            trust_client=store.trust,
+            index_client=store.index,
+            transport=store.transport,
+            store_url=STORE,
+            root=store.packages,
+            platform_name=PLATFORM,
+            now=store.now,
+        ).digest
+
+    with pytest.raises(EnginePackageRefusedError) as caught:
+        stage()
+    assert caught.value.code == "signature_refused"
+    assert address + ".mldsa" in store.seen
+
+    store.served[address + ".mldsa"] = pq_fixtures.publisher_companion(
+        _manifest_name(store.build_1), store.served[address]
+    )
+    assert stage() == store.build_1

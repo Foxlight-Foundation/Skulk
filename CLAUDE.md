@@ -1813,7 +1813,9 @@ failure, and the last verified copy keeps serving. The model registry and
 capability store (including engine trust) readers check on every refresh, for
 Foxlight's feeds only (another URL has no embedded post-quantum root), through
 `security/pq_tuf.py`. The store's catalog is checked under the retained store
-policy's publisher role; runtime releases and engine documents are not wired yet. Old Skulk never fetches these files, so publishers can add
+policy's publisher role, and so are the engine index and manifests (through
+the engine trust client, `security/pq_publisher.py`) and store-following
+managed-plugin runtime releases. Old Skulk never fetches these files, so publishers can add
 them without breaking released readers. Never put ML-DSA keys inside a TUF root
 while released readers would reject them; work lands on
 `initiative/pq-hardening`.

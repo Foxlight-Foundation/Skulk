@@ -35,6 +35,7 @@ from skulk.extensions.capability_store import (
     CAPABILITY_STORE_TRUST_URL,
 )
 from skulk.extensions.runtime_artifacts import RuntimeTrust
+from skulk.security.tests import pq_fixtures
 
 
 def _expiry(days: int) -> datetime:
@@ -197,3 +198,30 @@ def trust_document(
         .model_dump_json()
         .encode()
     )
+
+
+def serve_pq_store_policy(repository: StoreRepository, *, required: bool) -> None:
+    """Serve a test post-quantum store policy and companions for the current roles.
+
+    Signed by the test keys of `skulk.security.tests.pq_fixtures`, so only a
+    client built with `pq_root=pq_fixtures.fixture_root(STORE_FEED)` trusts
+    them. Call again after each publication: companions name role versions.
+    """
+    base = repository.base_url
+    policy, policy_companion = pq_fixtures.signed_policy(
+        pq_fixtures.STORE_FEED, required=required
+    )
+    repository.files[f"{base}pq/policy.json"] = policy
+    repository.files[f"{base}pq/policy.json.mldsa"] = policy_companion
+    online = pq_fixtures.fixture_key("online")
+    roles = {
+        "root": (repository.embedded_root, pq_fixtures.fixture_key("root"), 1),
+        "targets": (repository.targets.to_bytes(), online, repository.publications),
+        "snapshot": (repository.snapshot.to_bytes(), online, repository.publications),
+        "timestamp": (repository.timestamp.to_bytes(), online, repository.timestamps),
+    }
+    for role, (data, key, version) in roles.items():
+        name = f"{version}.{role}.json"
+        repository.files[f"{base}metadata/{name}.mldsa"] = pq_fixtures.companion(
+            name, data, key
+        )

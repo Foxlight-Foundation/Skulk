@@ -1,4 +1,13 @@
-"""Durable downloads from one owner-configured private signed release source."""
+"""Durable downloads from one owner-configured private signed release source.
+
+An installation that follows the built-in capability store also checks each
+release's metadata against its post-quantum companion (the metadata URL plus
+``.mldsa``) under the ``publisher`` role of the store's signed policy. While
+that policy is optional a missing or invalid companion is only reported;
+once the store requires post-quantum signatures the release is refused
+before anything is reviewed or downloaded. Installations on a private source
+with their own owner-supplied trust get no post-quantum check.
+"""
 
 import asyncio
 import hashlib
@@ -44,9 +53,18 @@ from skulk.extensions.runtime_files import (
 )
 from skulk.extensions.runtime_install import RuntimeInstaller, finish_runtime_work
 from skulk.extensions.runtime_integrity import RuntimePathTooLongError
+from skulk.security.pq_companion import (
+    COMPANION_SUFFIX,
+    MAX_COMPANION_BYTES,
+    PqCompanionError,
+)
+from skulk.security.pq_publisher import PublisherDocumentChecker
 from skulk.utils.runtime_files import open_private
 
 _OBJECT = TypeAdapter(dict[str, JsonValue])
+
+_COMPANION_SECONDS: Final = 10
+"""Overall deadline for reading a release's post-quantum companion."""
 
 LEGACY_STORE_BINDING_FILE: Final = "store-binding.json"
 """Where an earlier build marked an installation following the built-in store.
@@ -367,10 +385,23 @@ class RuntimeDownloads:
     """
 
     def __init__(
-        self, root: Path, *, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        root: Path,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        publisher: PublisherDocumentChecker | None = None,
     ) -> None:
-        """Open durable state without network access or automatic replay."""
+        """Open durable state without network access or automatic replay.
+
+        Args:
+            root: The installation's directory.
+            transport: Network transport, injectable for tests.
+            publisher: The built-in store's trust client, which checks a
+                store-following release's post-quantum companion under the
+                store's policy. None skips that check.
+        """
         self.root = root
+        self.publisher = publisher
         self.directory = root / "downloads"
         private_directory(self.directory)
         self.installer = RuntimeInstaller(root)
@@ -850,6 +881,8 @@ class RuntimeDownloads:
                             raise ValueError("release metadata exceeds bound")
                         raw.extend(chunk)
                 runtime = await self.installer.inspect_metadata(bytes(raw))
+                if source.follows_store:
+                    await self._check_store_companion(source, bytes(raw))
                 if source != self.source():
                     raise ValueError("release source changed")
                 reviews = self.directory / "reviews"
@@ -866,6 +899,69 @@ class RuntimeDownloads:
                 return self._review(runtime, source)
             except (httpx.HTTPError, TimeoutError):
                 raise ValueError("release metadata unavailable") from None
+
+    async def _check_store_companion(self, source: ReleaseSource, raw: bytes) -> None:
+        """Check a store-following release against its post-quantum companion.
+
+        Runs after the classical signature verified and before the review is
+        written, so a refused release leaves nothing to submit.
+
+        Raises:
+            ValueError: The store requires post-quantum signatures and the
+                release metadata lacks a valid one.
+        """
+        checker = self.publisher
+        if checker is None:
+            return
+        parsed = urlsplit(source.base_url)
+        name = f"{parsed.hostname}{parsed.path}{source.metadata_filename}"
+        try:
+            if not await asyncio.to_thread(checker.needs_publisher_companion):
+                return
+            try:
+                # The metadata read has its own deadline; a slow or trickling
+                # companion counts as missing, for the policy to judge.
+                async with asyncio.timeout(_COMPANION_SECONDS):
+                    companion = await self._download_companion(source)
+            except TimeoutError:
+                companion = None
+            await asyncio.to_thread(
+                checker.check_publisher_document, name, raw, companion
+            )
+        except PqCompanionError:
+            raise ValueError(
+                "release metadata lacks a valid post-quantum signature"
+            ) from None
+
+    async def _download_companion(self, source: ReleaseSource) -> bytes | None:
+        """Read the release metadata's ``.mldsa`` companion, or None if absent.
+
+        Absence decides nothing here: the store's policy does.
+        """
+        try:
+            async with (
+                self._client(source) as client,
+                client.stream(
+                    "GET",
+                    source.base_url
+                    + quote(source.metadata_filename)
+                    + COMPANION_SUFFIX,
+                ) as response,
+            ):
+                if (
+                    response.status_code != 200
+                    or response.headers.get("content-encoding", "identity")
+                    != "identity"
+                ):
+                    return None
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > MAX_COMPANION_BYTES:
+                        return None
+                    raw.extend(chunk)
+                return bytes(raw)
+        except httpx.HTTPError:
+            return None
 
     @staticmethod
     def _response(response: httpx.Response) -> None:
