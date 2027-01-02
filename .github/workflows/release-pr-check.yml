@@ -1,0 +1,28 @@
+# A pull request into main that changes the project version is a release. It
+# must carry the changelog section, the release notes page, the docs sidebar
+# entry and a lock file at the same version (the 2.6.1 notes page shipped
+# without its sidebar entry). PRs that leave the version unchanged pass.
+name: release-pr-check
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Check the release is complete
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "$BASE_REF"
+          python3 scripts/check_release_branches.py release-pr --base "origin/$BASE_REF"

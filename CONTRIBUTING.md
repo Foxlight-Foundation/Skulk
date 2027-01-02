@@ -561,6 +561,36 @@ releasable state. Open pull requests against `dev` (the repository
 default); release promotion PRs from `dev` to `main` are opened by the
 maintainers.
 
+### Hotfixes, back-merges and release notes
+
+A hotfix may be released straight from `main`. The same day, merge `main`
+back into `dev` with a merge commit (never a squash or rebase, which would
+leave the hotfix commits looking unmerged), keep `dev`'s changes where they
+overlap, and make sure `dev` carries a version after `main`'s. Otherwise the
+next release from `dev` silently drops the fix, and `dev` builds carry the
+released version number.
+
+Two workflows enforce this:
+
+- `backmerge-alarm` opens one "Back-merge main into dev" issue (label
+  `backmerge`) whenever `main` has ordinary commits `dev` lacks, or `dev`'s
+  version is not after `main`'s, and closes it once `dev` catches up. Merge
+  commits are ignored, so a normal promotion does not trigger it. It runs on
+  pushes to `main` and `dev` and daily.
+- `release-pr-check` fails a pull request into `main` that changes the project
+  version unless it includes a dated `## [X.Y.Z] - YYYY-MM-DD` section in
+  `CHANGELOG.md`, `website/docs/release-notes/X.Y.Z.md`, that page's entry in
+  `website/sidebars.ts`, and `uv.lock` at the same version. A placeholder such
+  as `## [X.Y.Z] - Unreleased` keeps it red until the date is set at
+  promotion.
+
+Both run `scripts/check_release_branches.py`, which you can run locally:
+
+```bash
+python3 scripts/check_release_branches.py backmerge
+python3 scripts/check_release_branches.py release-pr --base origin/main
+```
+
 ### Fresh-install release qualification
 
 An end-to-end run against an existing configured fleet is regression coverage,

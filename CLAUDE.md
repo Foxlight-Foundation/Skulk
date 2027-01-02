@@ -2803,6 +2803,14 @@ to `main` are opened by maintainers. This rule restates, for agents, the
 branching model already documented in
 [`CONTRIBUTING.md`](CONTRIBUTING.md) - keep the two in step if either changes.
 
+A hotfix released from `main` is merged back into `dev` (merge commit, never
+squash or rebase) the same day, and `dev` then carries a version after
+`main`'s. The `backmerge-alarm` workflow keeps a "Back-merge main into dev"
+issue open until that is true; `release-pr-check` fails a version-changing PR
+into `main` without a dated changelog section, release notes page, sidebar
+entry and matching `uv.lock`. Both use `scripts/check_release_branches.py`;
+see CONTRIBUTING.md "Hotfixes, back-merges and release notes".
+
 ### Experimental code stays out of dev
 
 Unproven, demo-bound, or design-in-motion work never merges to dev. It lives
