@@ -1,0 +1,73 @@
+# Opens one "Back-merge main into dev" issue when main has commits dev lacks,
+# or dev does not carry a newer version than main, and closes it once dev
+# catches up. A hotfix released from main must come back to dev, or the next
+# release from dev silently loses it (2.6.1 went four days unmerged).
+#
+# Scheduled runs and push-to-main triggers only fire once this file is on
+# main, the default branch. Until then the push-to-dev trigger runs it on every
+# dev merge.
+name: backmerge-alarm
+
+on:
+  push:
+    branches: [main, dev]
+  # A change to the alarm itself runs it on its PR, against the real branches.
+  pull_request:
+    paths:
+      - ".github/workflows/backmerge-alarm.yml"
+      - "scripts/check_release_branches.py"
+  schedule:
+    - cron: "23 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: backmerge-alarm
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Compare main and dev
+        id: compare
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main dev
+          python3 scripts/check_release_branches.py backmerge \
+            --main origin/main --dev origin/dev \
+            --body-file "$RUNNER_TEMP/backmerge.md" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/backmerge.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.compare.outputs.status }}
+        run: |
+          set -euo pipefail
+          label=backmerge
+          title="Back-merge main into dev"
+          body="$RUNNER_TEMP/backmerge.md"
+          gh label create "$label" --color D93F0B \
+            --description "main has released work that dev lacks" --force >/dev/null
+          number=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
+          if [ "$STATUS" = "behind" ]; then
+            if [ -n "$number" ]; then
+              gh issue edit "$number" --body-file "$body" >/dev/null
+              echo "updated issue #$number"
+            else
+              gh issue create --title "$title" --label "$label" --body-file "$body"
+            fi
+          elif [ -n "$number" ]; then
+            gh issue close "$number" --comment "$(cat "$body")"
+            echo "closed issue #$number"
+          else
+            echo "dev contains main; no issue open"
+          fi
